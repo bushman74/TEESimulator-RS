@@ -67,6 +67,12 @@ object App {
                 SystemLogger.info("OmegaRelay engine not configured (no omega-relay.conf).")
             }
 
+            // Mount the SOTER forge on the on-demand soterserver process. The supervisor
+            // binds and (re)injects on its own thread, returning at once so it never blocks the
+            // loop; the first bind is deferred until sys.boot_completed so the boot window is
+            // never disturbed (issue #48).
+            SoterProcessSupervisor.start(systemContext)
+
             // This starts the message queue processing. It blocks here indefinitely
             // processing messages until Looper.myLooper().quit() is called.
             Looper.loop()
