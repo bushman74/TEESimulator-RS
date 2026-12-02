@@ -74,6 +74,7 @@ dependencies {
     // okio comes in transitively via okhttp.
     implementation(libs.msgpack.core)
     implementation(libs.okhttp)
+    testImplementation(libs.junit)
 }
 
 // --- Rust native cert gen build task ---
@@ -197,6 +198,44 @@ androidComponents {
 
                 // The destination for all the above 'from' operations.
                 into(tempModuleDir)
+
+                if (isDebug) {
+                    doLast {
+                        // Debug-only: grant the keystore + soterserver (platform_app) domains
+                        // external-storage access for the per-UID NDJSON sink. diag.sh (shipped
+                        // only in debug) carries the shell side of the diagnostic plane.
+                        tempModuleDir.get().asFile.resolve("sepolicy.rule")
+                            .appendText(
+                                "\nallow keystore media_rw_data_file { dir file } *" +
+                                    "\nallow platform_app media_rw_data_file { dir file } *\n",
+                            )
+                    }
+                }
+
+                doLast {
+                    // Android module installers and shells reject CRLF scripts from Windows checkouts.
+                    val unixTextFiles =
+                        listOf(
+                            "customize.sh",
+                            "service.sh",
+                            "action.sh",
+                            "action_i18n.sh",
+                            "uninstall.sh",
+                            "diag.sh",
+                            "daemon",
+                            "META-INF/com/google/android/update-binary",
+                            "META-INF/com/google/android/updater-script",
+                        )
+
+                    unixTextFiles.forEach { relativePath ->
+                        val file = tempModuleDir.get().asFile.resolve(relativePath)
+                        if (file.isFile) {
+                            val normalized =
+                                file.readText().replace("\r\n", "\n").replace("\r", "\n")
+                            file.writeText(normalized)
+                        }
+                    }
+                }
             }
 
         // Task 2: Zip the prepared files from the temporary directory.
