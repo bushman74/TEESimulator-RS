@@ -283,131 +283,189 @@ class KeyMintSecurityLevelInterceptor(
         txId: Long,
         callingUid: Int,
         data: Parcel,
-    ): TransactionResult = runCatching {
-        SystemLogger.debug("[TX_ID: $txId] createOperation parcel: dataSize=${data.dataSize()} dataAvail=${data.dataAvail()} dataPos=${data.dataPosition()}")
-        data.enforceInterface(IKeystoreSecurityLevel.DESCRIPTOR)
-        val keyDescriptor = data.readTypedObject(KeyDescriptor.CREATOR)!!
+    ): TransactionResult =
+        runCatching {
+                SystemLogger.debug(
+                    "[TX_ID: $txId] createOperation parcel: dataSize=${data.dataSize()} dataAvail=${data.dataAvail()} dataPos=${data.dataPosition()}"
+                )
+                data.enforceInterface(IKeystoreSecurityLevel.DESCRIPTOR)
+                val keyDescriptor = data.readTypedObject(KeyDescriptor.CREATOR)!!
 
-        SystemLogger.debug("[TX_ID: $txId] createOperation descriptor: domain=${keyDescriptor.domain} nspace=${keyDescriptor.nspace} alias=${keyDescriptor.alias}")
+                SystemLogger.debug(
+                    "[TX_ID: $txId] createOperation descriptor: domain=${keyDescriptor.domain} nspace=${keyDescriptor.nspace} alias=${keyDescriptor.alias}"
+                )
 
-        // Android framework calls createOperation with domain=APP+alias;
-        // keystore2 internally resolves to KEY_ID — but software keys never
-        // reach keystore2's database, so we must handle both lookup paths.
-        val resolvedEntry: Map.Entry<KeyIdentifier, GeneratedKeyInfo> =
-            when (keyDescriptor.domain) {
-                Domain.APP -> {
-                    val alias = keyDescriptor.alias ?: run {
-                        SystemLogger.info("[TX_ID: $txId] createOperation domain=APP with null alias, forwarding to HAL")
-                        return TransactionResult.ContinueAndSkipPost
+                // Android framework calls createOperation with domain=APP+alias;
+                // keystore2 internally resolves to KEY_ID — but software keys never
+                // reach keystore2's database, so we must handle both lookup paths.
+                val resolvedEntry: Map.Entry<KeyIdentifier, GeneratedKeyInfo> =
+                    when (keyDescriptor.domain) {
+                        Domain.APP -> {
+                            val alias =
+                                keyDescriptor.alias
+                                    ?: run {
+                                        SystemLogger.info(
+                                            "[TX_ID: $txId] createOperation domain=APP with null alias, forwarding to HAL"
+                                        )
+                                        return TransactionResult.ContinueAndSkipPost
+                                    }
+                            val key = KeyIdentifier(callingUid, alias)
+                            generatedKeys[key]?.let { java.util.AbstractMap.SimpleEntry(key, it) }
+                                ?: run {
+                                    SystemLogger.info(
+                                        "[TX_ID: $txId] createOperation alias=$alias not in generatedKeys, forwarding to HAL"
+                                    )
+                                    return TransactionResult.ContinueAndSkipPost
+                                }
+                        }
+                        Domain.KEY_ID -> {
+                            val nspace = keyDescriptor.nspace
+                            val entry =
+                                if (nspace == null || nspace == 0L) null
+                                else
+                                    generatedKeys.entries
+                                        .filter { it.key.uid == callingUid }
+                                        .find { it.value.nspace == nspace }
+                            entry
+                                ?: run {
+                                    SystemLogger.info(
+                                        "[TX_ID: $txId] createOperation KeyId(${keyDescriptor.nspace}) NOT FOUND for uid=$callingUid. Forwarding to HAL."
+                                    )
+                                    return TransactionResult.ContinueAndSkipPost
+                                }
+                        }
+                        else -> {
+                            SystemLogger.info(
+                                "[TX_ID: $txId] createOperation domain=${keyDescriptor.domain}, forwarding to HAL"
+                            )
+                            return TransactionResult.ContinueAndSkipPost
+                        }
                     }
-                    val key = KeyIdentifier(callingUid, alias)
-                    generatedKeys[key]?.let { java.util.AbstractMap.SimpleEntry(key, it) } ?: run {
-                        SystemLogger.info("[TX_ID: $txId] createOperation alias=$alias not in generatedKeys, forwarding to HAL")
-                        return TransactionResult.ContinueAndSkipPost
+                val generatedKeyInfo = resolvedEntry.value
+                val resolvedKeyId = resolvedEntry.key
+
+                trackAndEnforceOpLimit(callingUid, txId)?.let {
+                    return it
+                }
+
+                SystemLogger.info("[TX_ID: $txId] Creating SOFTWARE operation for uid=$callingUid.")
+
+                val params = data.createTypedArray(KeyParameter.CREATOR)!!
+                val parsedParams =
+                    KeyMintAttestation(params).let { p ->
+                        if (p.algorithm != 0) p
+                        else {
+                            val keyAlgo = generatedKeyInfo.keyPair?.private?.algorithm
+                            p.copy(
+                                algorithm =
+                                    when (keyAlgo) {
+                                        "EC",
+                                        "ECDSA" -> Algorithm.EC
+                                        "RSA" -> Algorithm.RSA
+                                        else -> generatedKeyInfo.keyParams?.algorithm ?: p.algorithm
+                                    }
+                            )
+                        }
+                    }
+                val forced = data.readBoolean()
+
+                val requestedPurpose = parsedParams.purpose.firstOrNull()
+                if (requestedPurpose == null) {
+                    return InterceptorUtils.createServiceSpecificErrorReply(
+                        KEYMINT_INVALID_ARGUMENT
+                    )
+                }
+
+                if (forced) {
+                    return InterceptorUtils.createServiceSpecificErrorReply(
+                        RESPONSE_PERMISSION_DENIED
+                    )
+                }
+
+                AuthorizeCreate.check(generatedKeyInfo.keyParams, parsedParams, params)?.let {
+                    errorCode ->
+                    SystemLogger.info(
+                        "[TX_ID: $txId] authorize_create rejected: errorCode=$errorCode"
+                    )
+                    return InterceptorUtils.createServiceSpecificErrorReply(errorCode)
+                }
+
+                val keyParams = generatedKeyInfo.keyParams
+                val effectiveParams =
+                    if (keyParams != null) {
+                        keyParams.copy(
+                            purpose = parsedParams.purpose,
+                            digest = parsedParams.digest.ifEmpty { keyParams.digest },
+                            blockMode = parsedParams.blockMode.ifEmpty { keyParams.blockMode },
+                            padding = parsedParams.padding.ifEmpty { keyParams.padding },
+                            rsaOaepMgfDigest =
+                                parsedParams.rsaOaepMgfDigest.ifEmpty {
+                                    keyParams.rsaOaepMgfDigest
+                                },
+                            nonce = parsedParams.nonce,
+                            minMacLength = parsedParams.minMacLength ?: keyParams.minMacLength,
+                            macLength = parsedParams.macLength,
+                        )
+                    } else parsedParams
+
+                val opLatency =
+                    when (securityLevel) {
+                        SecurityLevel.STRONGBOX -> STRONGBOX_OP_LATENCY_FLOOR_MS
+                        SecurityLevel.TRUSTED_ENVIRONMENT -> TEE_OP_LATENCY_FLOOR_MS
+                        else -> 0L
+                    }
+                val softwareOperation =
+                    SoftwareOperation(
+                        txId,
+                        generatedKeyInfo.keyPair,
+                        generatedKeyInfo.secretKey,
+                        effectiveParams,
+                        opLatency,
+                    )
+
+                if (keyParams?.usageCountLimit != null) {
+                    val limit = keyParams.usageCountLimit
+                    val remaining =
+                        usageCounters.getOrPut(resolvedKeyId) {
+                            java.util.concurrent.atomic.AtomicInteger(limit)
+                        }
+                    if (remaining.get() <= 0) {
+                        cleanupKeyData(resolvedKeyId)
+                        usageCounters.remove(resolvedKeyId)
+                        return InterceptorUtils.createServiceSpecificErrorReply(
+                            RESPONSE_KEY_NOT_FOUND
+                        )
+                    }
+                    softwareOperation.onFinishCallback = {
+                        if (remaining.decrementAndGet() <= 0) {
+                            cleanupKeyData(resolvedKeyId)
+                            usageCounters.remove(resolvedKeyId)
+                            SystemLogger.info(
+                                "Key $resolvedKeyId exhausted (USAGE_COUNT_LIMIT=$limit)."
+                            )
+                        }
                     }
                 }
-                Domain.KEY_ID -> {
-                    val nspace = keyDescriptor.nspace
-                    val entry = if (nspace == null || nspace == 0L) null
-                        else generatedKeys.entries
-                            .filter { it.key.uid == callingUid }
-                            .find { it.value.nspace == nspace }
-                    entry ?: run {
-                        trackAndEnforceOpLimit(callingUid, txId)?.let { return it }
-                        SystemLogger.info("[TX_ID: $txId] createOperation KeyId(${keyDescriptor.nspace}) NOT FOUND for uid=$callingUid. Forwarding to HAL.")
-                        return TransactionResult.Continue
+
+                val maxOps =
+                    if (securityLevel == SecurityLevel.STRONGBOX) STRONGBOX_MAX_CONCURRENT_OPS
+                    else MAX_CONCURRENT_OPS_PER_UID
+                pruneOpsForUid(callingUid, softwareOperation, maxOps)
+                val operationBinder = SoftwareOperationBinder(softwareOperation)
+
+                val response =
+                    CreateOperationResponse().apply {
+                        iOperation = operationBinder
+                        operationChallenge = null
+                        parameters = softwareOperation.beginParameters
                     }
-                }
-                else -> {
-                    SystemLogger.info("[TX_ID: $txId] createOperation domain=${keyDescriptor.domain}, forwarding to HAL")
-                    return TransactionResult.ContinueAndSkipPost
-                }
+
+                InterceptorUtils.createTypedObjectReply(response)
             }
-        val generatedKeyInfo = resolvedEntry.value
-        val resolvedKeyId = resolvedEntry.key
-
-        trackAndEnforceOpLimit(callingUid, txId)?.let { return it }
-
-        SystemLogger.info("[TX_ID: $txId] Creating SOFTWARE operation for uid=$callingUid.")
-
-        val params = data.createTypedArray(KeyParameter.CREATOR)!!
-        val parsedParams = KeyMintAttestation(params).let { p ->
-            if (p.algorithm != 0) p
-            else {
-                val keyAlgo = generatedKeyInfo.keyPair?.private?.algorithm
-                p.copy(algorithm = when (keyAlgo) {
-                    "EC", "ECDSA" -> Algorithm.EC
-                    "RSA" -> Algorithm.RSA
-                    else -> generatedKeyInfo.keyParams?.algorithm ?: p.algorithm
-                })
+            .getOrElse {
+                SystemLogger.error("Error during createOperation for UID $callingUid.", it)
+                InterceptorUtils.createServiceSpecificErrorReply(KEYMINT_UNKNOWN_ERROR)
             }
-        }
-        val forced = data.readBoolean()
-
-        val requestedPurpose = parsedParams.purpose.firstOrNull()
-        if (requestedPurpose == null) {
-            return InterceptorUtils.createServiceSpecificErrorReply(KEYMINT_INVALID_ARGUMENT)
-        }
-
-        if (forced) {
-            return InterceptorUtils.createServiceSpecificErrorReply(RESPONSE_PERMISSION_DENIED)
-        }
-
-        AuthorizeCreate.check(generatedKeyInfo.keyParams, parsedParams, params)?.let { errorCode ->
-            SystemLogger.info("[TX_ID: $txId] authorize_create rejected: errorCode=$errorCode")
-            return InterceptorUtils.createServiceSpecificErrorReply(errorCode)
-        }
-
-        val keyParams = generatedKeyInfo.keyParams
-        val effectiveParams = if (keyParams != null) {
-            keyParams.copy(
-                purpose = parsedParams.purpose,
-                digest = parsedParams.digest.ifEmpty { keyParams.digest },
-                blockMode = parsedParams.blockMode.ifEmpty { keyParams.blockMode },
-                padding = parsedParams.padding.ifEmpty { keyParams.padding },
-                nonce = parsedParams.nonce,
-                minMacLength = parsedParams.minMacLength ?: keyParams.minMacLength,
-            )
-        } else parsedParams
-
-        val opLatency = if (securityLevel == SecurityLevel.STRONGBOX) STRONGBOX_OP_LATENCY_FLOOR_MS else 0L
-        val softwareOperation = SoftwareOperation(txId, generatedKeyInfo.keyPair, generatedKeyInfo.secretKey, effectiveParams, opLatency)
-
-        if (keyParams?.usageCountLimit != null) {
-            val limit = keyParams.usageCountLimit
-            val remaining = usageCounters.getOrPut(resolvedKeyId) {
-                java.util.concurrent.atomic.AtomicInteger(limit)
-            }
-            if (remaining.get() <= 0) {
-                cleanupKeyData(resolvedKeyId)
-                usageCounters.remove(resolvedKeyId)
-                return InterceptorUtils.createServiceSpecificErrorReply(RESPONSE_KEY_NOT_FOUND)
-            }
-            softwareOperation.onFinishCallback = {
-                if (remaining.decrementAndGet() <= 0) {
-                    cleanupKeyData(resolvedKeyId)
-                    usageCounters.remove(resolvedKeyId)
-                    SystemLogger.info("Key $resolvedKeyId exhausted (USAGE_COUNT_LIMIT=$limit).")
-                }
-            }
-        }
-
-        val maxOps = if (securityLevel == SecurityLevel.STRONGBOX) STRONGBOX_MAX_CONCURRENT_OPS else MAX_CONCURRENT_OPS_PER_UID
-        pruneOpsForUid(callingUid, softwareOperation, maxOps)
-        val operationBinder = SoftwareOperationBinder(softwareOperation)
-
-        val response =
-            CreateOperationResponse().apply {
-                iOperation = operationBinder
-                operationChallenge = null
-                parameters = softwareOperation.beginParameters
-            }
-
-        InterceptorUtils.createTypedObjectReply(response)
-    }.getOrElse {
-        SystemLogger.error("Error during createOperation for UID $callingUid.", it)
-        InterceptorUtils.createServiceSpecificErrorReply(KEYMINT_UNKNOWN_ERROR)
-    }
 
     private fun handleGenerateKey(txId: Long, callingUid: Int, callingPid: Int, data: Parcel): TransactionResult {
         val oversized = data.dataSize() > MAX_ALIAS_LENGTH
