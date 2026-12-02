@@ -1,6 +1,5 @@
 package org.matrix.TEESimulator.util
 
-import android.hardware.security.keymint.SecurityLevel
 import android.os.Build
 import android.os.SystemProperties
 import java.io.ByteArrayOutputStream
@@ -9,13 +8,16 @@ import java.io.FileInputStream
 import java.security.MessageDigest
 import java.time.LocalDate
 import java.util.concurrent.ThreadLocalRandom
+import javax.xml.parsers.DocumentBuilderFactory
 import org.bouncycastle.asn1.ASN1EncodableVector
 import org.bouncycastle.asn1.ASN1Integer
 import org.bouncycastle.asn1.DEROctetString
 import org.bouncycastle.asn1.DERSequence
 import org.matrix.TEESimulator.attestation.DeviceAttestationService
+import org.matrix.TEESimulator.config.BootStateManager
 import org.matrix.TEESimulator.config.ConfigurationManager
 import org.matrix.TEESimulator.logging.SystemLogger
+import org.w3c.dom.Element
 
 /**
  * Provides utility functions for accessing Android system properties and device-specific
@@ -44,6 +46,7 @@ object AndroidDeviceUtils {
                 DeviceAttestationService.CachedAttestationData?.verifiedBootKey
             },
             expectedSize = 32,
+            recordSource = { bootKeySource = it },
         )
     }
 
@@ -61,8 +64,15 @@ object AndroidDeviceUtils {
                 DeviceAttestationService.CachedAttestationData?.verifiedBootHash
             },
             expectedSize = 32,
+            recordSource = { bootHashSource = it },
         )
     }
+
+    // Records which fallback tier supplied bootKey/bootHash so the diagnostic dossier can flag a
+    // random-fallback value — a real verifiedBootKey that resolves to random bytes is a textbook
+    // simulated-TEE tell. Populated by initializeBootProperty on first access.
+    @Volatile private var bootKeySource: String = "uninitialized"
+    @Volatile private var bootHashSource: String = "uninitialized"
 
     /**
      * Public function to explicitly trigger the initialization of the boot key and hash. Accessing
@@ -90,9 +100,11 @@ object AndroidDeviceUtils {
         propertyName: String,
         attestationValueProvider: () -> ByteArray?,
         expectedSize: Int,
+        recordSource: (String) -> Unit,
     ): ByteArray {
         getProperty(propertyName, expectedSize)?.let {
             SystemLogger.debug("Using $propertyName from system property: ${it.toHex()}")
+            recordSource("system-prop")
             persistToFile(propertyName, it)
             return it
         }
@@ -100,7 +112,8 @@ object AndroidDeviceUtils {
         try {
             attestationValueProvider()?.let {
                 SystemLogger.debug("Using $propertyName from TEE attestation: ${it.toHex()}")
-                setProperty(propertyName, it)
+                recordSource("tee-attestation")
+                setBootProperty(propertyName, it)
                 persistToFile(propertyName, it)
                 return it
             }
@@ -110,13 +123,15 @@ object AndroidDeviceUtils {
 
         readFromFile(propertyName, expectedSize)?.let {
             SystemLogger.debug("Using $propertyName from persistent file: ${it.toHex()}")
-            setProperty(propertyName, it)
+            recordSource("persistent-file")
+            setBootProperty(propertyName, it)
             return it
         }
 
         return generateRandomBytes(expectedSize).also {
             SystemLogger.debug("Using randomly generated $propertyName: ${it.toHex()}")
-            setProperty(propertyName, it)
+            recordSource("random-fallback")
+            setBootProperty(propertyName, it)
             persistToFile(propertyName, it)
         }
     }
@@ -164,16 +179,43 @@ object AndroidDeviceUtils {
         }
     }
 
+    private fun setBootProperty(name: String, bytes: ByteArray) {
+        if (!BootStateManager.shouldSpoofBootProps()) {
+            SystemLogger.info("Skipping system property '$name' because boot prop spoofing is disabled")
+            return
+        }
+        setProperty(name, bytes)
+    }
+
+    internal fun setProperty(name: String, value: String) {
+        try {
+            SystemLogger.debug("Setting system property '$name' to: $value")
+            val command = arrayOf("resetprop", name, value)
+            val process = Runtime.getRuntime().exec(command)
+            val exitCode = process.waitFor()
+
+            if (exitCode != 0) {
+                val errorOutput = process.errorStream.bufferedReader().readText()
+                SystemLogger.error(
+                    "resetprop for '$name' failed with exit code $exitCode: $errorOutput"
+                )
+            }
+        } catch (e: Exception) {
+            SystemLogger.error("Failed to set '$name' property via resetprop.", e)
+        }
+    }
+
     private fun generateRandomBytes(size: Int): ByteArray =
         ByteArray(size).also { ThreadLocalRandom.current().nextBytes(it) }
 
     private val PERSIST_DIR = File("/data/adb/tricky_store")
 
-    private fun fileForProperty(propertyName: String): File = when (propertyName) {
-        "ro.boot.vbmeta.digest" -> File(PERSIST_DIR, "boot_hash.bin")
-        "ro.boot.vbmeta.public_key_digest" -> File(PERSIST_DIR, "boot_key.bin")
-        else -> File(PERSIST_DIR, "${propertyName.replace('.', '_')}.bin")
-    }
+    private fun fileForProperty(propertyName: String): File =
+        when (propertyName) {
+            "ro.boot.vbmeta.digest" -> File(PERSIST_DIR, "boot_hash.bin")
+            "ro.boot.vbmeta.public_key_digest" -> File(PERSIST_DIR, "boot_key.bin")
+            else -> File(PERSIST_DIR, "${propertyName.replace('.', '_')}.bin")
+        }
 
     private fun persistToFile(propertyName: String, bytes: ByteArray) {
         try {
@@ -220,11 +262,7 @@ object AndroidDeviceUtils {
     fun describeSources(uid: Int): String {
         val customPatchLevel = ConfigurationManager.getPatchLevelForUid(uid) != null
         val osVersionSource =
-            when {
-                romOsVersion() != null -> "rom"
-                DeviceAttestationService.CachedAttestationData?.osVersion != null -> "cache"
-                else -> "map"
-            }
+            if (DeviceAttestationService.CachedAttestationData?.osVersion != null) "cache" else "map"
         return "osVersion=$osVersion(src=$osVersionSource) " +
             "osPatch=${getPatchLevel(uid)} vendorPatch=${getVendorPatchLevelLong(uid)} " +
             "bootPatch=${getBootPatchLevelLong(uid)} customPatchLevel=$customPatchLevel " +
@@ -298,7 +336,10 @@ object AndroidDeviceUtils {
             // Resolve from live system prop — matches what detectors see via getprop,
             // even when PIF has spoofed ro.build.version.security_patch via resetprop
             resolvedValue.equals("prop", ignoreCase = true) ->
-                parsePatchLevelValue(SystemProperties.get("ro.build.version.security_patch", ""), isLong)
+                parsePatchLevelValue(
+                    SystemProperties.get("ro.build.version.security_patch", ""),
+                    isLong,
+                )
             resolvedValue.equals("no", ignoreCase = true) -> DO_NOT_REPORT
             else -> parsePatchLevelValue(resolvedValue, isLong)
         }
@@ -349,7 +390,9 @@ object AndroidDeviceUtils {
                 6 -> { // YYYYMM
                     val year = normalized.substring(0, 4).toInt()
                     val month = normalized.substring(4, 6).toInt()
-                    if (isLong) year * 10000 + month * 100 + 1 else year * 100 + month
+                    // Synthesizing day=01 from YYYY-MM disagrees with real device bulletins;
+                    // propagate null so callers fall back to a YYYY-MM-DD source.
+                    if (isLong) null else year * 100 + month
                 }
                 else -> null
             }
@@ -368,6 +411,9 @@ object AndroidDeviceUtils {
 
     private val osVersionMap =
         mapOf(
+            // SDK 37 (Android 17). The named VERSION_CODES constant does not exist at
+            // compileSdk 36, so use the literal value.
+            SDK_37 to 170000,
             Build.VERSION_CODES.BAKLAVA to 160000,
             Build.VERSION_CODES.VANILLA_ICE_CREAM to 150000,
             Build.VERSION_CODES.UPSIDE_DOWN_CAKE to 140000,
@@ -378,28 +424,13 @@ object AndroidDeviceUtils {
             Build.VERSION_CODES.Q to 100000,
         )
 
-    // Derive osVersion from the running ROM's release string (what stock AOSP keymaster does),
-    // e.g. "17" -> 170000, "12.1" -> 120100. On Samsung devices the cached hardware-TEE value is
-    // frozen at the vendor's shipping Android version (e.g. 13 -> 130000) regardless of the ROM,
-    // which breaks coherence with the spoofed fingerprint; prefer the real OS release instead.
-    private fun romOsVersion(): Int? {
-        // Take the leading numeric prefix of each dotted component so suffixed releases
-        // such as "17-beta" or "12.1.0-rc1" still resolve; a non-numeric major (e.g. a
-        // preview codename) yields null and lets the caller fall back.
-        fun String.leadingInt(): Int? = takeWhile { it.isDigit() }.toIntOrNull()
-        val parts = Build.VERSION.RELEASE.split(".")
-        val major = parts.getOrNull(0)?.leadingInt() ?: return null
-        val minor = parts.getOrNull(1)?.leadingInt() ?: 0
-        val sub = parts.getOrNull(2)?.leadingInt() ?: 0
-        return major * 10000 + minor * 100 + sub
-    }
-
     val osVersion: Int
         get() =
-            romOsVersion()
-                ?: DeviceAttestationService.CachedAttestationData?.osVersion
+            DeviceAttestationService.CachedAttestationData?.osVersion
                 ?: osVersionMap[Build.VERSION.SDK_INT]
-                ?: 160000 // Default to a recent version
+                // Derive a plausible value for unmapped future SDKs instead of pinning to
+                // one release: SDK 26 (Android 8.0) shipped osVersion 80000.
+                ?: (Build.VERSION.SDK_INT - 20) * 10000
 
     private val attestVersionMap =
         mapOf(
@@ -411,40 +442,335 @@ object AndroidDeviceUtils {
             Build.VERSION_CODES.UPSIDE_DOWN_CAKE to 300, // KeyMint 3.0
             Build.VERSION_CODES.VANILLA_ICE_CREAM to 300, // KeyMint 3.0
             Build.VERSION_CODES.BAKLAVA to 400, // KeyMint 4.0
+            SDK_37 to 500, // KeyMint 5.0
         )
 
+    /** AOSP-mandated attestation version for the running OS, or null when the SDK is unmapped. */
+    internal val aospAttestVersion: Int?
+        get() = attestVersionMap[Build.VERSION.SDK_INT]
+
     /**
-     * Retrieves the attestation version based on security level and OS version. StrongBox (level 2)
-     * requires version 300.
+     * Retrieves the attestation version for the given security level. A readable KeyMint VINTF
+     * declaration wins first, so local probes that compare the attested version against the
+     * device's manifest see a coherent pair. Otherwise the legacy chain applies: cached attestation
+     * data, then attestVersionMap[SDK_INT], then 400 as last resort.
      *
      * @param securityLevel The security level of the attestation (1 for TEE, 2 for StrongBox).
      * @return The appropriate attestation version number.
      */
     fun getAttestVersion(securityLevel: Int): Int {
-        // StrongBox security level requires an attestation version of at least 300.
-        if (securityLevel == SecurityLevel.STRONGBOX) {
-            return 300
+        vintfVersionFor(securityLevel)?.let { version ->
+            SystemLogger.debug(
+                "attestVersion=${version.attestationVersion} source=vintf securityLevel=$securityLevel"
+            )
+            return version.attestationVersion
         }
+
         val cached = DeviceAttestationService.CachedAttestationData?.attestVersion
-        val version = cached
-            ?: attestVersionMap[Build.VERSION.SDK_INT]
-            ?: 400 // Default to a recent version
-        val source = when {
-            cached != null -> "cache"
-            attestVersionMap.containsKey(Build.VERSION.SDK_INT) -> "map"
-            else -> "default"
-        }
+        val version =
+            cached ?: attestVersionMap[Build.VERSION.SDK_INT] ?: 400 // Default to a recent version
+        val source =
+            when {
+                cached != null -> "cache"
+                attestVersionMap.containsKey(Build.VERSION.SDK_INT) -> "map"
+                else -> "default"
+            }
         SystemLogger.debug("attestVersion=$version source=$source securityLevel=$securityLevel")
+        SystemLogger.debug(
+            "vintf-version attest=$version keymaster=$version source=$source securityLevel=$securityLevel"
+        )
         return version
     }
 
     /**
-     * Retrieves the Keymaster/KeyMint version based on the attestation version.
+     * Retrieves the Keymaster/KeyMint version. A readable KeyMint VINTF declaration is
+     * authoritative because recent local detectors compare the attested version directly against
+     * the manifest declaration.
      *
      * @param securityLevel The security level, used to determine the correct attestation version.
      * @return The appropriate Keymaster or KeyMint version number.
      */
-    fun getKeymasterVersion(securityLevel: Int): Int = getAttestVersion(securityLevel)
+    fun getKeymasterVersion(securityLevel: Int): Int {
+        vintfVersionFor(securityLevel)?.let { version ->
+            SystemLogger.debug(
+                "keymasterVersion=${version.keymasterVersion} source=vintf securityLevel=$securityLevel"
+            )
+            return version.keymasterVersion
+        }
+        return getAttestVersion(securityLevel)
+    }
+
+    /**
+     * KeyMint/Keymaster version pair resolved from a device VINTF manifest. [attestationVersion] is
+     * the value written into the attestation record; [keymasterVersion] is the HAL version field.
+     * They coincide for AIDL KeyMint and diverge only for legacy HIDL Keymaster.
+     */
+    private data class VintfKeyMintVersion(
+        val attestationVersion: Int,
+        val keymasterVersion: Int,
+        val sourcePath: String,
+    )
+
+    private const val SECURITY_LEVEL_TEE = 1
+    private const val SECURITY_LEVEL_STRONGBOX = 2
+
+    /** VINTF-resolved KeyMint version for the requested security level, or null. */
+    private fun vintfVersionFor(securityLevel: Int): VintfKeyMintVersion? =
+        if (securityLevel == SECURITY_LEVEL_STRONGBOX) {
+            vintfStrongBoxKeyMintVersion
+        } else {
+            vintfKeyMintVersion
+        }
+
+    /**
+     * KeyMint version for the TEE ("default" instance) derived from the device's VINTF
+     * manifests, or null when none is readable. Resolved lazily so the manifest scan
+     * happens once, off the attestation hot path.
+     */
+    private val vintfKeyMintVersion: VintfKeyMintVersion? by lazy {
+        readVintfKeyMintVersion(SECURITY_LEVEL_TEE).also { version ->
+            if (version != null) {
+                SystemLogger.info(
+                    "Using KeyMint version from VINTF: attestation=${version.attestationVersion}, " +
+                        "keymaster=${version.keymasterVersion}, source=${version.sourcePath}"
+                )
+            } else {
+                SystemLogger.debug(
+                    "No usable KeyMint VINTF declaration found; using attestation fallback"
+                )
+            }
+        }
+    }
+
+    /**
+     * KeyMint version for the StrongBox ("strongbox" instance). Null when the device has
+     * no StrongBox KeyMint HAL declared; callers must then not synthesize one.
+     */
+    private val vintfStrongBoxKeyMintVersion: VintfKeyMintVersion? by lazy {
+        readVintfKeyMintVersion(SECURITY_LEVEL_STRONGBOX).also { version ->
+            if (version != null) {
+                SystemLogger.info(
+                    "Using StrongBox KeyMint version from VINTF: " +
+                        "attestation=${version.attestationVersion}, source=${version.sourcePath}"
+                )
+            } else {
+                SystemLogger.debug("No StrongBox KeyMint VINTF declaration found")
+            }
+        }
+    }
+
+    /** Highest KeyMint version declared in VINTF for [securityLevel], or null. */
+    private fun readVintfKeyMintVersion(securityLevel: Int): VintfKeyMintVersion? {
+        val files = linkedMapOf<String, File>()
+
+        VINTF_MANIFEST_DIRS.forEach { path ->
+            val dir = File(path)
+            if (!dir.exists() || !dir.isDirectory) return@forEach
+            val listed =
+                runCatching {
+                        dir.listFiles { file ->
+                            file.isFile && file.name.endsWith(".xml", ignoreCase = true)
+                        }
+                    }
+                    .getOrElse { throwable ->
+                        SystemLogger.debug("Unable to list VINTF dir $path: ${throwable.message}")
+                        null
+                    }
+            listed?.forEach { file -> files[file.absolutePath] = file }
+        }
+
+        VINTF_MANIFEST_FILES.forEach { path ->
+            val file = File(path)
+            if (file.exists() && file.isFile) {
+                files[file.absolutePath] = file
+            }
+        }
+
+        // Scan APEX-mounted VINTF fragments (e.g. com.android.hardware.* APEXes can
+        // carry their own HAL manifests under etc/vintf). Only directories are
+        // interesting here; the per-APEX manifest.xml file lives inside them.
+        runCatching {
+                File(APEX_VINTF_GLOB).listFiles { f -> f.isDirectory }?.forEach { apexDir ->
+                    val vintfDir = File(apexDir, "etc/vintf")
+                    if (vintfDir.isDirectory) {
+                        vintfDir
+                            .listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }
+                            ?.forEach { files[it.absolutePath] = it }
+                    }
+                }
+            }
+            .onFailure { SystemLogger.debug("Unable to scan APEX VINTF dirs: ${it.message}") }
+
+        return files.values
+            .flatMap { file ->
+                runCatching { parseKeyMintVersions(file, securityLevel) }
+                    .getOrElse { throwable ->
+                        SystemLogger.debug(
+                            "Unable to parse KeyMint VINTF ${file.absolutePath}: ${throwable.message}"
+                        )
+                        emptyList()
+                    }
+            }
+            .maxByOrNull { it.attestationVersion }
+    }
+
+    /** KeyMint/Keymaster versions a manifest declares for [securityLevel]'s instance. */
+    private fun parseKeyMintVersions(
+        file: File,
+        securityLevel: Int,
+    ): List<VintfKeyMintVersion> {
+        val document = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file)
+        val root = document.documentElement ?: return emptyList()
+
+        return directChildElements(root, "hal").flatMap { hal ->
+            val halName = directChildTexts(hal, "name").firstOrNull().orEmpty()
+            val versions = directChildTexts(hal, "version")
+            val fqnames = directChildTexts(hal, "fqname")
+            val interfaces =
+                directChildElements(hal, "interface").associate { interfaceElement ->
+                    val name = directChildTexts(interfaceElement, "name").firstOrNull().orEmpty()
+                    val instances = directChildTexts(interfaceElement, "instance").toSet()
+                    name to instances
+                }
+
+            when (halName) {
+                KEYMINT_HAL_NAME ->
+                    if (hasInstance(fqnames, interfaces, KEYMINT_INTERFACE_NAME, securityLevel)) {
+                        versions.mapNotNull { version ->
+                            version
+                                .toIntOrNull()
+                                ?.takeIf { it > 0 }
+                                ?.let { aidlVersion ->
+                                    val attestationVersion = aidlVersion * 100
+                                    VintfKeyMintVersion(
+                                        attestationVersion = attestationVersion,
+                                        keymasterVersion = attestationVersion,
+                                        sourcePath = file.absolutePath,
+                                    )
+                                }
+                        }
+                    } else {
+                        emptyList()
+                    }
+                KEYMASTER_HAL_NAME ->
+                    if (hasInstance(fqnames, interfaces, KEYMASTER_INTERFACE_NAME, securityLevel)) {
+                        // <version> and <interface> declarations are shared by every
+                        // instance in the HAL element; FQNames are per-instance, so only
+                        // take versions from FQNames naming the requested instance.
+                        val matchingFqnames =
+                            fqnames.filter { fqname -> fqnameMatches(fqname, KEYMASTER_INTERFACE_NAME, securityLevel) }
+                        (versions.flatMap(::expandHidlVersions) +
+                                matchingFqnames.mapNotNull(::versionFromFqname))
+                            .distinct()
+                            .mapNotNull { version ->
+                                expectedLegacyVersions(version)?.let { expected ->
+                                    VintfKeyMintVersion(
+                                        attestationVersion = expected.second,
+                                        keymasterVersion = expected.first,
+                                        sourcePath = file.absolutePath,
+                                    )
+                                }
+                            }
+                    } else {
+                        emptyList()
+                    }
+                else -> emptyList()
+            }
+        }
+    }
+
+    private fun directChildElements(parent: Element, tagName: String): List<Element> = buildList {
+        val children = parent.childNodes
+        for (index in 0 until children.length) {
+            val child = children.item(index)
+            if (child is Element && child.tagName == tagName) {
+                add(child)
+            }
+        }
+    }
+
+    private fun directChildTexts(parent: Element, tagName: String): List<String> =
+        directChildElements(parent, tagName)
+            .map { it.textContent.trim() }
+            .filter { it.isNotEmpty() }
+
+    private fun hasDefaultInstance(
+        fqnames: List<String>,
+        interfaces: Map<String, Set<String>>,
+        interfaceName: String,
+    ): Boolean = hasInstance(fqnames, interfaces, interfaceName, SECURITY_LEVEL_TEE)
+
+    /**
+     * Whether the HAL declaration covers the instance matching [securityLevel]: "default"
+     * for the TEE, "strongbox" for StrongBox. Mirrors libvintf's per-instance resolution so
+     * a StrongBox-only declaration (or its absence) is not mistaken for the TEE's.
+     */
+    private fun hasInstance(
+        fqnames: List<String>,
+        interfaces: Map<String, Set<String>>,
+        interfaceName: String,
+        securityLevel: Int,
+    ): Boolean =
+        fqnames.any { fqname -> fqnameMatches(fqname, interfaceName, securityLevel) } ||
+            interfaces[interfaceName]?.contains(instanceFor(securityLevel)) == true
+
+    /** VINTF instance name for [securityLevel]. */
+    private fun instanceFor(securityLevel: Int): String =
+        if (securityLevel == SECURITY_LEVEL_STRONGBOX) STRONGBOX_INSTANCE else DEFAULT_INSTANCE
+
+    /** Whether [fqname] names [interfaceName] at [securityLevel]'s instance. */
+    private fun fqnameMatches(fqname: String, interfaceName: String, securityLevel: Int): Boolean =
+        fqname.substringAfter("::", fqname).substringBefore("/") == interfaceName &&
+            fqname.substringAfter("/", "") == instanceFor(securityLevel)
+
+    private fun versionFromFqname(fqname: String): String? =
+        FQNAME_VERSION_REGEX.find(fqname)?.groupValues?.getOrNull(1)
+
+    private fun expectedLegacyVersions(version: String): Pair<Int, Int>? =
+        when (version) {
+            "3.0" -> 3 to 2
+            "4.0" -> 4 to 3
+            "4.1" -> 41 to 4
+            else -> null
+        }
+
+    private fun expandHidlVersions(version: String): List<String> {
+        val range = HIDL_VERSION_RANGE_REGEX.matchEntire(version) ?: return listOf(version)
+        val major = range.groupValues[1]
+        val firstMinor = range.groupValues[2].toInt()
+        val lastMinor = range.groupValues[3].toInt()
+        return (firstMinor..lastMinor).map { minor -> "$major.$minor" }
+    }
+
+    private const val SDK_37 = 37
+
+    private val VINTF_MANIFEST_DIRS =
+        listOf(
+            "/system/etc/vintf/manifest",
+            "/system_ext/etc/vintf/manifest",
+            "/product/etc/vintf/manifest",
+            "/vendor/etc/vintf/manifest",
+            "/odm/etc/vintf/manifest",
+        )
+    private val VINTF_MANIFEST_FILES =
+        listOf(
+            "/system/etc/vintf/manifest.xml",
+            "/system_ext/etc/vintf/manifest.xml",
+            "/product/etc/vintf/manifest.xml",
+            "/vendor/etc/vintf/manifest.xml",
+            "/odm/etc/vintf/manifest.xml",
+        )
+    // VINTF fragments shipped inside APEXes. /apex/* is only globbed at read time
+    // because the set of mounted APEXes varies per device and boot state.
+    private const val APEX_VINTF_GLOB = "/apex"
+    private const val KEYMINT_HAL_NAME = "android.hardware.security.keymint"
+    private const val KEYMASTER_HAL_NAME = "android.hardware.keymaster"
+    private const val KEYMINT_INTERFACE_NAME = "IKeyMintDevice"
+    private const val KEYMASTER_INTERFACE_NAME = "IKeymasterDevice"
+    private const val DEFAULT_INSTANCE = "default"
+    private const val STRONGBOX_INSTANCE = "strongbox"
+    private val FQNAME_VERSION_REGEX = Regex("^@([0-9]+(?:\\.[0-9]+)?)::")
+    private val HIDL_VERSION_RANGE_REGEX = Regex("^([0-9]+)\\.([0-9]+)-([0-9]+)$")
 
     // --- APEX and Module Hash Properties ---
 
@@ -539,11 +865,12 @@ object AndroidDeviceUtils {
 
     val moduleHash: ByteArray by lazy {
         DeviceAttestationService.CachedAttestationData?.moduleHash
+            ?.also { SystemLogger.debug { "module-hash source=cache hash=${it.toHex().take(8)}" } }
+            ?: supplementaryModuleHash()?.also {
+                SystemLogger.debug { "module-hash source=framework-api hash=${it.toHex().take(8)}" }
+            }
             ?: runCatching {
-                    data class ModuleEntry(
-                        val nameEncoded: ByteArray,
-                        val fullEncoded: ByteArray,
-                    )
+                    data class ModuleEntry(val nameEncoded: ByteArray, val fullEncoded: ByteArray)
 
                     val modules =
                         apexInfos.map { (packageName, versionCode) ->
@@ -576,11 +903,37 @@ object AndroidDeviceUtils {
 
                     MessageDigest.getInstance("SHA-256").digest(finalDerSet)
                 }
+                .onSuccess {
+                    SystemLogger.debug { "module-hash source=rederive hash=${it.toHex().take(8)}" }
+                }
+                .onFailure { SystemLogger.debug { "module-hash source=zero hash=00000000" } }
                 .getOrElse {
                     SystemLogger.error("Failed to compute module hash.", it)
                     ByteArray(32)
                 }
     }
+
+    /**
+     * Reads the module-hash DER pre-image straight from the framework's own KeyStoreManager and
+     * SHA-256's it, so the value byte-matches what a verifier derives from the same
+     * getSupplementaryAttestationInfo call. Returns null on any failure (e.g. the API is
+     * unreachable from this process) so the caller falls back to local re-derivation.
+     */
+    private fun supplementaryModuleHash(): ByteArray? =
+        runCatching {
+                // @SystemApi surface added in Android 16, absent from the compile SDK, so reflect.
+                val managerClass = Class.forName("android.security.keystore.KeyStoreManager")
+                val manager = managerClass.getMethod("getInstance").invoke(null)
+                // MODULE_HASH is the KeyMint tag (TagType.BYTES | 724 = 0x900002D4), read from the
+                // framework so it matches the verifier's argument exactly.
+                val moduleHashTag = managerClass.getField("MODULE_HASH").getInt(null)
+                val derPreImage =
+                    managerClass
+                        .getMethod("getSupplementaryAttestationInfo", Int::class.java)
+                        .invoke(manager, moduleHashTag) as ByteArray
+                MessageDigest.getInstance("SHA-256").digest(derPreImage)
+            }
+            .getOrNull()
 
     private fun compareByteArrays(a: ByteArray, b: ByteArray): Int {
         val length = minOf(a.size, b.size)
