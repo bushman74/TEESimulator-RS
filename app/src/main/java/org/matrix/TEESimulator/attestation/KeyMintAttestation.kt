@@ -59,6 +59,7 @@ data class KeyMintAttestation(
     val maxUsesPerBoot: Int?,
     val maxBootLevel: Int?,
     val minMacLength: Int?,
+    val macLength: Int?,
     val rsaOaepMgfDigest: List<Int>,
     // KeyMint v5 (Android 17). Present only when the request carries Tag.ML_DSA_VARIANT;
     // null for every other key type. We never generate ML-DSA keys ourselves, but parsing
