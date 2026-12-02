@@ -26,6 +26,13 @@ object ConfigurationManager {
         PATCH,
         /** Generate a new certificate chain from scratch. */
         GENERATE,
+        /**
+         * Forward the attestation request to a remote OmegaRelay Provider over the
+         * relay server. The forged leaf certificate carries a real TEE-issued chain
+         * from the Provider device. Requires `omega-relay.conf` to be present in
+         * the config directory and the network to be reachable.
+         */
+        RELAY,
     }
 
     // --- Configuration Paths ---
@@ -91,19 +98,23 @@ object ConfigurationManager {
     /** Determines if a new certificate needs to be generated for a given UID. */
     fun shouldGenerate(uid: Int): Boolean = getPackageModeForUid(uid) == Mode.GENERATE
 
+    /**
+     * Determines if attestation for a given UID should be forwarded to the
+     * OmegaRelay Provider. True only when the package was tagged with `@` in
+     * target.txt (or when AUTO resolves to RELAY because TEE is broken on
+     * this device but Relay is configured and reachable).
+     */
+    fun shouldRelay(uid: Int): Boolean = getPackageModeForUid(uid) == Mode.RELAY
+
     fun shouldSkipUid(uid: Int): Boolean = getPackageModeForUid(uid) == null
 
-    fun isAutoMode(uid: Int): Boolean {
-        for (pkg in getPackagesForUid(uid)) {
-            when (packageModes[pkg]) {
-                Mode.GENERATE,
-                Mode.PATCH -> return false
-                Mode.AUTO -> return true
-                null -> continue
-            }
-        }
-        return false
-    }
+    fun isAutoMode(uid: Int): Boolean = getPackageModeForUid(uid) == Mode.AUTO
+
+    /**
+     * Returns the resolved [Mode] for a UID, or null if the UID's package isn't
+     * in target.txt at all.
+     */
+    fun getResolvedModeForUid(uid: Int): Mode? = getPackageModeForUid(uid)
 
     private fun getPackageModeForUid(uid: Int): Mode? {
         val packages = getPackagesForUid(uid)
@@ -113,14 +124,27 @@ object ConfigurationManager {
             when (packageModes[pkg]) {
                 Mode.GENERATE -> return Mode.GENERATE
                 Mode.PATCH -> return Mode.PATCH
-                Mode.AUTO ->
-                    return if (DeviceAttestationService.isTeeFunctional) Mode.PATCH
-                    else Mode.GENERATE
+                Mode.RELAY -> return Mode.RELAY
+                Mode.AUTO -> return resolveAuto()
                 null -> continue
             }
         }
         return null
     }
+
+    /**
+     * Resolve AUTO to a concrete mode. Currently keeps the original TEES-RS
+     * behaviour:
+     *   - if TEE is functional → PATCH (cheapest, leaf-rewrite of real chain)
+     *   - else → GENERATE     (synthesize a chain from a local keybox)
+     *
+     * Future: when RelayClient is wired in, prefer RELAY over GENERATE if
+     * connected to an Omega Provider, since a real remote TEE chain beats a
+     * locally-synthesized one. Keep this as a single function so the policy
+     * lives in one place.
+     */
+    private fun resolveAuto(): Mode =
+        if (DeviceAttestationService.isTeeFunctional) Mode.PATCH else Mode.GENERATE
 
     /**
      * Retrieves the custom patch level configuration for a given UID. It first checks for a
@@ -175,6 +199,12 @@ object ConfigurationManager {
                     trimmedLine.endsWith("?") -> {
                         val pkg = trimmedLine.removeSuffix("?").trim()
                         newModes[pkg] = Mode.PATCH
+                        newKeyboxes[pkg] = currentKeybox
+                    }
+                    // Suffix '@' means force RELAY mode (OmegaRelay extension).
+                    trimmedLine.endsWith("@") -> {
+                        val pkg = trimmedLine.removeSuffix("@").trim()
+                        newModes[pkg] = Mode.RELAY
                         newKeyboxes[pkg] = currentKeybox
                     }
                     else -> {
@@ -263,9 +293,7 @@ object ConfigurationManager {
             // resolves to the real device prop — force boot/vendor through the same path
             // to prevent cross-component date mismatches on non-Pixel devices.
             if (newGlobalLevel?.system.equals("prop", ignoreCase = true)) {
-                SystemLogger.info(
-                    "system=prop: forcing boot/vendor to derive from device props (were: boot=${newGlobalLevel?.boot}, vendor=${newGlobalLevel?.vendor})"
-                )
+                SystemLogger.info("system=prop: forcing boot/vendor to derive from device props (were: boot=${newGlobalLevel?.boot}, vendor=${newGlobalLevel?.vendor})")
                 newGlobalLevel = newGlobalLevel?.copy(boot = "prop", vendor = "prop")
             }
             contextLines.remove("") // Remove global context to iterate over packages next
@@ -298,12 +326,10 @@ object ConfigurationManager {
 
             val file = if (event != DELETE) File(configRoot, path) else null
             when (path) {
-                TARGET_PACKAGES_FILE ->
-                    file?.let { loadTargetPackages(it) }
-                        ?: SystemLogger.warning("$TARGET_PACKAGES_FILE was deleted.")
-                PATCH_LEVEL_FILE ->
-                    file?.let { loadPatchLevelConfig(it) }
-                        ?: SystemLogger.warning("$PATCH_LEVEL_FILE was deleted.")
+                TARGET_PACKAGES_FILE -> file?.let { loadTargetPackages(it) }
+                    ?: SystemLogger.warning("$TARGET_PACKAGES_FILE was deleted.")
+                PATCH_LEVEL_FILE -> file?.let { loadPatchLevelConfig(it) }
+                    ?: SystemLogger.warning("$PATCH_LEVEL_FILE was deleted.")
                 // Any change to an XML file is assumed to be a keybox.
                 // The cache in KeyBoxManager will handle reloading it on its next use.
                 else ->
@@ -313,15 +339,10 @@ object ConfigurationManager {
                         )
                         KeyBoxManager.invalidateCache(path)
                         if (Build.VERSION.SDK_INT > Build.VERSION_CODES.R) {
-                            // Drop only the patched cert chains so the next
-                            // attestation request re-signs with the new keybox.
-                            // Do NOT drop generatedKeys — that would destroy
-                            // every alias/private key in memory and on disk,
-                            // logging users out of any app that pinned a
-                            // persisted keystore alias.
+                            // Clear cached keys possibly containing old certificates
                             org.matrix.TEESimulator.interception.keystore.shim
                                 .KeyMintSecurityLevelInterceptor
-                                .invalidatePatchedChains("updating $file")
+                                .clearAllGeneratedKeys("updating $file")
                         }
                     }
             }

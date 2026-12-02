@@ -32,6 +32,7 @@ data class KeyMintAttestation(
     val certificateNotBefore: Date?,
     val certificateNotAfter: Date?,
     val attestationChallenge: ByteArray?,
+    val attestationApplicationId: ByteArray? = null,
     val brand: ByteArray?,
     val device: ByteArray?,
     val product: ByteArray?,
@@ -58,7 +59,6 @@ data class KeyMintAttestation(
     val maxUsesPerBoot: Int?,
     val maxBootLevel: Int?,
     val minMacLength: Int?,
-    val macLength: Int? = null,
     val rsaOaepMgfDigest: List<Int>,
 ) {
     /** Secondary constructor that populates the fields by parsing an array of `KeyParameter`. */
@@ -108,6 +108,9 @@ data class KeyMintAttestation(
         // AOSP: [key_param(tag = ATTESTATION_CHALLENGE, field = Blob)]
         attestationChallenge = params.findBlob(Tag.ATTESTATION_CHALLENGE),
 
+        // AOSP: [key_param(tag = ATTESTATION_APPLICATION_ID, field = Blob)]
+        attestationApplicationId = params.findBlob(Tag.ATTESTATION_APPLICATION_ID),
+
         // AOSP: [key_param(tag = ATTESTATION_ID_*, field = Blob)]
         brand = params.findBlob(Tag.ATTESTATION_ID_BRAND),
         device = params.findBlob(Tag.ATTESTATION_ID_DEVICE),
@@ -135,7 +138,6 @@ data class KeyMintAttestation(
         maxUsesPerBoot = params.findInteger(Tag.MAX_USES_PER_BOOT),
         maxBootLevel = params.findInteger(Tag.MAX_BOOT_LEVEL),
         minMacLength = params.findInteger(Tag.MIN_MAC_LENGTH),
-        macLength = params.findInteger(Tag.MAC_LENGTH),
         rsaOaepMgfDigest = params.findAllDigests(Tag.RSA_OAEP_MGF_DIGEST),
     ) {
         // Log all parsed parameters for debugging purposes.
@@ -144,8 +146,7 @@ data class KeyMintAttestation(
 
     fun isAttestKey(): Boolean = purpose.size == 1 && purpose.contains(KeyPurpose.ATTEST_KEY)
 
-    fun isImportKey(): Boolean =
-        origin == KeyOrigin.IMPORTED || origin == KeyOrigin.SECURELY_IMPORTED
+    fun isImportKey(): Boolean = origin == KeyOrigin.IMPORTED || origin == KeyOrigin.SECURELY_IMPORTED
 }
 
 // --- Private helper extension functions for parsing KeyParameter arrays ---

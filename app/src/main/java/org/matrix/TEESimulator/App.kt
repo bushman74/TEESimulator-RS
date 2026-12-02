@@ -8,14 +8,13 @@ import android.os.Build
 import android.os.Looper
 import java.security.Security
 import org.bouncycastle.jce.provider.BouncyCastleProvider
-import org.matrix.TEESimulator.config.BootStateManager
 import org.matrix.TEESimulator.config.ConfigurationManager
 import org.matrix.TEESimulator.interception.keystore.AbstractKeystoreInterceptor
 import org.matrix.TEESimulator.interception.keystore.Keystore2Interceptor
 import org.matrix.TEESimulator.interception.keystore.KeystoreInterceptor
-import org.matrix.TEESimulator.interception.soter.SoterProcessSupervisor
 import org.matrix.TEESimulator.logging.SystemLogger
 import org.matrix.TEESimulator.pki.NativeCertGen
+import org.matrix.TEESimulator.relay.RelayEngine
 import org.matrix.TEESimulator.util.AndroidDeviceUtils
 
 /**
@@ -40,18 +39,12 @@ object App {
         }
 
         try {
-            val systemContext = prepareEnvironment()
-
-            // Spoof boot-state props before any hook attaches, so keystore2's
-            // cached snapshot reflects the spoofed values.
-            BootStateManager.apply()
-
-            // Load the package configuration.
-            ConfigurationManager.initialize()
-
+            prepareEnvironment()
             // Initialize and start the appropriate keystore interceptors.
             initializeInterceptors()
 
+            // Load the package configuration.
+            ConfigurationManager.initialize()
             // Set up the device's boot key and hash, which are crucial for attestation.
             AndroidDeviceUtils.setupBootKeyAndHash()
 
@@ -63,9 +56,16 @@ object App {
 
             NativeCertGen.initialize("/data/adb/modules/tricky_store/libcertgen.so")
 
-            // Mount the SOTER forge on the on-demand soterserver process. The supervisor
-            // binds and (re)injects on its own thread, returning at once so it never blocks the loop.
-            SoterProcessSupervisor.start(systemContext)
+            // Try to bring up the OmegaRelay client. If no /data/adb/tricky_store/
+            // omega-relay.conf exists, this returns false and RELAY mode in
+            // target.txt becomes a no-op (the engine reports "not initialized"
+            // and falls back). This is intentional: a fresh install shouldn't
+            // require relay config.
+            if (RelayEngine.initialize()) {
+                SystemLogger.info("OmegaRelay engine initialized.")
+            } else {
+                SystemLogger.info("OmegaRelay engine not configured (no omega-relay.conf).")
+            }
 
             // This starts the message queue processing. It blocks here indefinitely
             // processing messages until Looper.myLooper().quit() is called.
@@ -77,7 +77,7 @@ object App {
     }
 
     /** Initializes the necessary Android framework internals to satisfy KeyStore requirements. */
-    private fun prepareEnvironment(): Context {
+    private fun prepareEnvironment() {
         // 1. Prepare Main Looper
         if (Looper.getMainLooper() == null) {
             @Suppress("deprecation") Looper.prepareMainLooper()
@@ -86,10 +86,8 @@ object App {
         // 2. Initialize ActivityThread for the current process
         val activityThread = ActivityThread.systemMain()
 
-        // 3. Get the system context. The stub declares getSystemContext(): ContextImpl
-        //    (a bare class), so cast to the Context it really is at runtime for the wiring.
-        @Suppress("CAST_NEVER_SUCCEEDS")
-        val systemContext = activityThread.getSystemContext() as Context
+        // 3. Get the system context
+        val systemContext = activityThread.getSystemContext()
 
         // 4. Create a dummy Application object and attach the context
         val app = Application()
@@ -104,8 +102,6 @@ object App {
             ActivityThread::class.java.getDeclaredField("mInitialApplication")
         mInitialApplicationField.isAccessible = true
         mInitialApplicationField.set(activityThread, app)
-
-        return systemContext
     }
 
     /**
