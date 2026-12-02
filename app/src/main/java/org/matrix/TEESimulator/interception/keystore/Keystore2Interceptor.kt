@@ -86,6 +86,54 @@ object Keystore2Interceptor : AbstractKeystoreInterceptor() {
     override fun onInterceptorReady(service: IBinder, backdoor: IBinder) {
         val keystoreInterface = IKeystoreService.Stub.asInterface(service)
         setupSecurityLevelInterceptors(keystoreInterface, backdoor)
+        setupMaintenanceInterceptor(backdoor)
+
+        // Find camera UIDs and pass them to the C++ hook
+        val bypassUids = mutableListOf<Int>()
+        try {
+            val pm = org.matrix.TEESimulator.App.appContext.packageManager
+            val apps = pm.getInstalledApplications(0)
+            if (apps != null) {
+                for (i in 0 until apps.size) {
+                    val app = apps[i]
+                    if (app.packageName != null && app.packageName.contains("camera", ignoreCase = true)) {
+                        val uid = app.uid
+                        if (!bypassUids.contains(uid)) {
+                            bypassUids.add(uid)
+                        }
+                        org.matrix.TEESimulator.logging.SystemLogger.info("Adding dynamic bypass UID $uid for camera package ${app.packageName}")
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            org.matrix.TEESimulator.logging.SystemLogger.error("Failed to fetch camera UIDs", e)
+        }
+        if (bypassUids.isNotEmpty()) {
+            setBypassUids(backdoor, bypassUids)
+        }
+    }
+
+    /**
+     * Hooks the keystore2 daemon's `android.security.maintenance` binder, which is hosted by the
+     * same process, so synthetic key state follows real key-lifecycle events. Best-effort: if the
+     * service is absent the synthetic plane simply forgoes lifecycle parity.
+     */
+    private fun setupMaintenanceInterceptor(backdoor: IBinder) {
+        runCatching {
+                ServiceManager.getService("android.security.maintenance")?.let { maintenance ->
+                    SystemLogger.info("Found maintenance binder. Registering interceptor...")
+                    register(
+                        backdoor,
+                        maintenance,
+                        Keystore2MaintenanceInterceptor,
+                        Keystore2MaintenanceInterceptor.interceptedCodes,
+                    )
+                }
+                    ?: SystemLogger.warning(
+                        "Maintenance binder not found; skipping lifecycle parity."
+                    )
+            }
+            .onFailure { SystemLogger.error("Failed to intercept maintenance binder.", it) }
     }
 
     private fun setupSecurityLevelInterceptors(service: IKeystoreService, backdoor: IBinder) {
