@@ -83,6 +83,32 @@ private object JcaAlgorithmMapper {
             }
         return "$keyAlgo/$blockMode/$padding"
     }
+
+    /**
+     * Maps KeyMint [Digest] integer constants to standard JCA message digest algorithm names
+     * for RSA-OAEP and MGF1 configurations.
+     *
+     * @param digest KeyMint digest integer constant, or null.
+     * @return Standard JCA algorithm name (e.g., "SHA-1", "SHA-256", "MD5").
+     */
+    fun mapOaepDigest(digest: Int?): String =
+        when (digest) {
+            Digest.MD5 -> "MD5"
+            Digest.SHA1 -> "SHA-1"
+            Digest.SHA_2_224 -> "SHA-224"
+            Digest.SHA_2_256 -> "SHA-256"
+            Digest.SHA_2_384 -> "SHA-384"
+            Digest.SHA_2_512 -> "SHA-512"
+            else -> "SHA-256"
+        }
+
+    fun mapMacAlgorithm(params: KeyMintAttestation): String =
+        when (params.digest.firstOrNull()) {
+            Digest.SHA_2_256 -> "HmacSHA256"
+            Digest.SHA_2_384 -> "HmacSHA384"
+            Digest.SHA_2_512 -> "HmacSHA512"
+            else -> "HmacSHA256"
+        }
 }
 
 private class Signer(keyPair: KeyPair, params: KeyMintAttestation) : CryptoPrimitive {
@@ -133,6 +159,7 @@ private class CipherPrimitive(
     cryptoKey: java.security.Key,
     params: KeyMintAttestation,
     private val opMode: Int,
+    private val txId: Long,
 ) : CryptoPrimitive {
     private val isAead = params.blockMode.firstOrNull() == BlockMode.GCM
     private val cipher: Cipher =
@@ -142,6 +169,27 @@ private class CipherPrimitive(
                 init(opMode, cryptoKey, javax.crypto.spec.GCMParameterSpec(128, nonce))
             } else if (nonce != null) {
                 init(opMode, cryptoKey, javax.crypto.spec.IvParameterSpec(nonce))
+            } else if (params.padding.firstOrNull() == PaddingMode.RSA_OAEP) {
+                val mainDigest = JcaAlgorithmMapper.mapOaepDigest(params.digest.firstOrNull())
+                // Per KeyMint AIDL Tag::RSA_OAEP_MGF_DIGEST, omitted MGF1 digest defaults to SHA-1
+                val mgfDigest =
+                    JcaAlgorithmMapper.mapOaepDigest(
+                        params.rsaOaepMgfDigest.firstOrNull() ?: Digest.SHA1
+                    )
+                init(
+                    opMode,
+                    cryptoKey,
+                    javax.crypto.spec.OAEPParameterSpec(
+                        mainDigest,
+                        "MGF1",
+                        java.security.spec.MGF1ParameterSpec(mgfDigest),
+                        javax.crypto.spec.PSource.PSpecified.DEFAULT,
+                    ),
+                )
+                SystemLogger.debug {
+                    "[SoftwareOp TX_ID: $txId] oaep-op main=$mainDigest mgf=$mgfDigest " +
+                        "mode=${if (opMode == Cipher.DECRYPT_MODE) "decrypt" else "encrypt"}"
+                }
             } else {
                 init(opMode, cryptoKey)
             }
@@ -224,11 +272,11 @@ class SoftwareOperation(
                 KeyPurpose.VERIFY -> Verifier(keyPair!!, params)
                 KeyPurpose.ENCRYPT -> {
                     val key: java.security.Key = secretKey ?: keyPair!!.public
-                    CipherPrimitive(key, params, Cipher.ENCRYPT_MODE)
+                    CipherPrimitive(key, params, Cipher.ENCRYPT_MODE, txId)
                 }
                 KeyPurpose.DECRYPT -> {
                     val key: java.security.Key = secretKey ?: keyPair!!.private
-                    CipherPrimitive(key, params, Cipher.DECRYPT_MODE)
+                    CipherPrimitive(key, params, Cipher.DECRYPT_MODE, txId)
                 }
                 KeyPurpose.AGREE_KEY -> KeyAgreementPrimitive(keyPair!!)
                 else ->
@@ -371,6 +419,34 @@ internal object KeystoreErrorCodes {
 
     val unknownError: Int by lazy {
         resolveField("android.hardware.security.keymint.ErrorCode", "UNKNOWN_ERROR", -1000)
+    }
+
+    val incompatibleBlockMode: Int by lazy {
+        resolveField("android.hardware.security.keymint.ErrorCode", "INCOMPATIBLE_BLOCK_MODE", -8)
+    }
+
+    val unsupportedPaddingMode: Int by lazy {
+        resolveField("android.hardware.security.keymint.ErrorCode", "UNSUPPORTED_PADDING_MODE", -10)
+    }
+
+    val incompatiblePaddingMode: Int by lazy {
+        resolveField("android.hardware.security.keymint.ErrorCode", "INCOMPATIBLE_PADDING_MODE", -11)
+    }
+
+    val incompatibleDigest: Int by lazy {
+        resolveField("android.hardware.security.keymint.ErrorCode", "INCOMPATIBLE_DIGEST", -13)
+    }
+
+    val incompatibleMgfDigest: Int by lazy {
+        resolveField("android.hardware.security.keymint.ErrorCode", "INCOMPATIBLE_MGF_DIGEST", -78)
+    }
+
+    val unsupportedMgfDigest: Int by lazy {
+        resolveField("android.hardware.security.keymint.ErrorCode", "UNSUPPORTED_MGF_DIGEST", -79)
+    }
+
+    val invalidMacLength: Int by lazy {
+        resolveField("android.hardware.security.keymint.ErrorCode", "INVALID_MAC_LENGTH", -57)
     }
 
     fun resolveField(className: String, fieldName: String, fallback: Int): Int =
