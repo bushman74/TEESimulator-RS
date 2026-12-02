@@ -411,7 +411,7 @@ class KeyMintSecurityLevelInterceptor(
                 val opLatency =
                     when (securityLevel) {
                         SecurityLevel.STRONGBOX -> STRONGBOX_OP_LATENCY_FLOOR_MS
-                        SecurityLevel.TRUSTED_ENVIRONMENT -> TEE_OP_LATENCY_FLOOR_MS
+                        SecurityLevel.TRUSTED_ENVIRONMENT -> TEE_LATENCY_FLOOR_MS
                         else -> 0L
                     }
                 val softwareOperation =
@@ -1161,9 +1161,6 @@ class KeyMintSecurityLevelInterceptor(
             generatedKeys[dstId] = info
             if (attestationKeys.remove(srcId)) attestationKeys.add(dstId)
             if (importedKeys.remove(srcId)) importedKeys.add(dstId)
-            softwareGrants.entries
-                .filter { it.value.ownerKeyId == srcId }
-                .forEach { softwareGrants[it.key] = it.value.copy(ownerKeyId = dstId) }
             GeneratedKeyPersistence.delete(srcId)
             SystemLogger.info(
                 "Migrated synthetic key $srcId -> $dstId (maintenance.migrateKeyNamespace)"
