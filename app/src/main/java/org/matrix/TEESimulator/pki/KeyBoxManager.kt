@@ -67,6 +67,17 @@ object KeyBoxManager {
      *
      * @param keyStoreFileName The name of the file to remove from the cache (e.g., "keybox.xml").
      */
+    /**
+     * Retrieves any usable attestation key from a key store file, preferring EC. EC can sign a
+     * leaf with either an EC or an RSA subject key, so it is the safe fallback when the requested
+     * algorithm has no matching entry.
+     */
+    fun getAnyAttestationKey(keyStoreFileName: String): KeyBox? {
+        val keyMap =
+            keyStoreCache.getOrPut(keyStoreFileName) { parseKeyStoreFile(keyStoreFileName) }
+        return keyMap[KeyProperties.KEY_ALGORITHM_EC] ?: keyMap.values.firstOrNull()
+    }
+
     fun invalidateCache(keyStoreFileName: String) {
         // ConcurrentHashMap.remove returns the value if it existed, or null if it didn't.
         if (keyStoreCache.remove(keyStoreFileName) != null) {
