@@ -18,6 +18,7 @@ import org.matrix.TEESimulator.logging.SystemLogger
 import org.matrix.TEESimulator.pki.NativeCertGen
 import org.matrix.TEESimulator.relay.RelayEngine
 import org.matrix.TEESimulator.util.AndroidDeviceUtils
+import org.matrix.TEESimulator.util.GmsUncertifiedCache
 
 /**
  * Main application object for TEESimulator. This object manages the application's lifecycle,
@@ -52,6 +53,9 @@ object App {
 
             // Load the package configuration.
             ConfigurationManager.initialize()
+            // A cached Play Protect verdict survives keybox/fingerprint changes. Drop it once per
+            // boot so the next GMS checkin sees the current configuration instead of a stale row.
+            GmsUncertifiedCache.clearAsync("daemon startup")
 
             // Initialize and start the appropriate keystore interceptors.
             initializeInterceptors()

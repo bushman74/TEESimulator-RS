@@ -10,6 +10,7 @@ import java.util.concurrent.ConcurrentHashMap
 import org.matrix.TEESimulator.attestation.DeviceAttestationService
 import org.matrix.TEESimulator.logging.SystemLogger
 import org.matrix.TEESimulator.pki.KeyBoxManager
+import org.matrix.TEESimulator.util.GmsUncertifiedCache
 
 /**
  * Manages application configuration, including which packages to process, what operation mode to
@@ -326,10 +327,16 @@ object ConfigurationManager {
 
             val file = if (event != DELETE) File(configRoot, path) else null
             when (path) {
-                TARGET_PACKAGES_FILE -> file?.let { loadTargetPackages(it) }
-                    ?: SystemLogger.warning("$TARGET_PACKAGES_FILE was deleted.")
-                PATCH_LEVEL_FILE -> file?.let { loadPatchLevelConfig(it) }
-                    ?: SystemLogger.warning("$PATCH_LEVEL_FILE was deleted.")
+                TARGET_PACKAGES_FILE -> {
+                    file?.let { loadTargetPackages(it) }
+                        ?: SystemLogger.warning("$TARGET_PACKAGES_FILE was deleted.")
+                    GmsUncertifiedCache.clearAsync("target.txt changed")
+                }
+                PATCH_LEVEL_FILE -> {
+                    file?.let { loadPatchLevelConfig(it) }
+                        ?: SystemLogger.warning("$PATCH_LEVEL_FILE was deleted.")
+                    GmsUncertifiedCache.clearAsync("security_patch.txt changed")
+                }
                 // Any change to an XML file is assumed to be a keybox.
                 // The cache in KeyBoxManager will handle reloading it on its next use.
                 else ->
@@ -344,6 +351,7 @@ object ConfigurationManager {
                                 .KeyMintSecurityLevelInterceptor
                                 .clearAllGeneratedKeys("updating $file")
                         }
+                        GmsUncertifiedCache.clearAsync("keybox changed: $path")
                     }
             }
         }
