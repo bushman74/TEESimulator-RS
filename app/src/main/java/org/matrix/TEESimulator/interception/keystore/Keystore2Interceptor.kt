@@ -355,11 +355,35 @@ object Keystore2Interceptor : AbstractKeystoreInterceptor() {
                 callingPid,
             )
 
-            if (!ConfigurationManager.shouldPatch(callingUid))
+            // Domain.GRANT is read by the grantee UID, which is not a target.txt package. The
+            // owner chain is still ours, so serve the exact chain cached for the leaf key.
+            val isGrant = keyDescriptor.domain == Domain.GRANT
+            if (!ConfigurationManager.shouldPatch(callingUid) && !isGrant)
                 return TransactionResult.SkipTransaction
 
             runCatching {
                     val response = reply.readTypedObject(KeyEntryResponse.CREATOR)!!
+
+                    if (isGrant) {
+                        val granteeChain = CertificateHelper.getCertificateChain(response)
+                        val ownerChain =
+                            KeyMintSecurityLevelInterceptor.findPatchedChainByLeafPublicKey(
+                                granteeChain?.firstOrNull()?.publicKey
+                            )
+                        if (ownerChain == null) {
+                            SystemLogger.debug(
+                                "[TX_ID: $txId] Domain.GRANT read has no cached owner chain; leaving the reply untouched."
+                            )
+                            return TransactionResult.SkipTransaction
+                        }
+                        CertificateHelper.updateCertificateChain(response.metadata, ownerChain)
+                            .getOrThrow()
+                        SystemLogger.debug(
+                            "[TX_ID: $txId] Served the owner's cached chain for Domain.GRANT (len=${ownerChain.size})."
+                        )
+                        return InterceptorUtils.createTypedObjectReply(response)
+                    }
+
                     val keyId = KeyIdentifier(callingUid, keyDescriptor.alias)
 
                     if (userUpdatedKeys.remove(keyId)) {
@@ -375,24 +399,6 @@ object Keystore2Interceptor : AbstractKeystoreInterceptor() {
                         )
 
                     SystemLogger.trace { "[TRACE-$txId] getKeyEntry $keyId: isImport=${parsedParameters.isImportKey()} origin=${parsedParameters.origin} inImportedKeys=${KeyMintSecurityLevelInterceptor.importedKeys.contains(keyId)} hasPatchedChain=${KeyMintSecurityLevelInterceptor.getPatchedChain(keyId) != null} isAttestKey=${parsedParameters.isAttestKey()}" }
-
-                    if (parsedParameters.isImportKey()) {
-                        val retainedChain = KeyMintSecurityLevelInterceptor.getPatchedChain(keyId)
-                        if (retainedChain == null) {
-                            SystemLogger.trace { "[TRACE-$txId] getKeyEntry $keyId: imported, no retained chain, skip" }
-                            SystemLogger.info("[TX_ID: $txId] Skip patching for imported key (no prior attestation).")
-                            return TransactionResult.SkipTransaction
-                        }
-                        SystemLogger.trace { "[TRACE-$txId] getKeyEntry $keyId: imported, SERVING RETAINED CHAIN (detection vector!)" }
-                        SystemLogger.info("[TX_ID: $txId] Imported key overwrote attested alias, serving retained chain for $keyId")
-                        CertificateHelper.updateCertificateChain(response.metadata, retainedChain).getOrThrow()
-                        response.metadata.authorizations =
-                            InterceptorUtils.patchAuthorizations(
-                                response.metadata.authorizations,
-                                callingUid,
-                            )
-                        return InterceptorUtils.createTypedObjectReply(response)
-                    }
 
                     if (KeyMintSecurityLevelInterceptor.importedKeys.contains(keyId)) {
                         SystemLogger.trace { "[TRACE-$txId] getKeyEntry $keyId: in importedKeys set, skip" }
@@ -541,6 +547,10 @@ object Keystore2Interceptor : AbstractKeystoreInterceptor() {
         metadata.certificateChain = certificateChain
 
         GeneratedKeyPersistence.rePersistIfNeeded(callingUid, generatedKeyInfo)
+        // The updated certificate chain is now in metadata.certificateChain. Drop every cached
+        // patched chain so the next getKeyEntry patches this new chain instead of returning the
+        // pre-update response (Duck Detector's Update persistence probe).
+        KeyMintSecurityLevelInterceptor.invalidatePatchedChains("updateSubcomponent")
 
         SystemLogger.verbose(
             "Key updated with sizes: [publicCert, certificateChain] = [${publicCert?.size}, ${certificateChain?.size}]"
