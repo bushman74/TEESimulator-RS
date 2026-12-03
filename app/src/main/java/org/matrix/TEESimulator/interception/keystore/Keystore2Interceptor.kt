@@ -405,7 +405,6 @@ object Keystore2Interceptor : AbstractKeystoreInterceptor() {
                         )
                         return TransactionResult.SkipTransaction
                     }
-                    }
 
                     val keyId = KeyIdentifier(callingUid, keyDescriptor.alias)
 
