@@ -20,6 +20,7 @@ import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import org.matrix.TEESimulator.attestation.AttestationBuilder
+import org.matrix.TEESimulator.attestation.AttestationIdentity
 import org.matrix.TEESimulator.attestation.AttestationConstants
 import org.matrix.TEESimulator.attestation.KeyMintAttestation
 import org.matrix.TEESimulator.config.ConfigurationManager
@@ -83,9 +84,12 @@ object CertificateGenerator {
         uid: Int,
         subjectKeyPair: KeyPair,
         attestKeyAlias: String?,
-        params: KeyMintAttestation,
+        requestParams: KeyMintAttestation,
         securityLevel: Int,
     ): List<Certificate>? {
+        // The keybox's RKP provisioning record supplies the identity of the apps in target.txt.
+        // The caller's requested tag set is preserved: this replaces values, it does not add IDs.
+        val params = AttestationIdentity.applyTo(requestParams, uid)
         val challenge = params.attestationChallenge
         if (challenge != null && challenge.size > AttestationConstants.CHALLENGE_LENGTH_LIMIT)
             throw IllegalArgumentException(

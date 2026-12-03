@@ -29,7 +29,7 @@ val gitExecutor = objects.newInstance(GitExecutor::class.java)
 
 val gitCommitCount = gitExecutor.execute("git rev-list HEAD --count", rootDir).toInt()
 val gitCommitHash = gitExecutor.execute("git rev-parse --verify --short HEAD", rootDir)
-val verName = "v6.1.0"
+val verName = "v6.2.0"
 
 android {
     namespace = "org.matrix.TEESimulator"
@@ -69,11 +69,6 @@ dependencies {
     compileOnly(project(":stub"))
     compileOnly(libs.annotation)
     implementation(libs.bcpkix)
-
-    // OmegaRelay consumer side: msgpack codec + OkHttp WebSocket client.
-    // okio comes in transitively via okhttp.
-    implementation(libs.msgpack.core)
-    implementation(libs.okhttp)
     testImplementation(libs.junit)
 }
 

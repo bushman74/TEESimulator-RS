@@ -16,7 +16,6 @@ import org.matrix.TEESimulator.interception.keystore.KeystoreInterceptor
 import org.matrix.TEESimulator.interception.soter.SoterProcessSupervisor
 import org.matrix.TEESimulator.logging.SystemLogger
 import org.matrix.TEESimulator.pki.NativeCertGen
-import org.matrix.TEESimulator.relay.RelayEngine
 import org.matrix.TEESimulator.util.AndroidDeviceUtils
 import org.matrix.TEESimulator.util.GmsUncertifiedCache
 
@@ -70,17 +69,6 @@ object App {
             Security.addProvider(BouncyCastleProvider())
 
             NativeCertGen.initialize("/data/adb/modules/tricky_store/libcertgen.so")
-
-            // Try to bring up the OmegaRelay client. If no /data/adb/tricky_store/
-            // omega-relay.conf exists, this returns false and RELAY mode in
-            // target.txt becomes a no-op (the engine reports "not initialized"
-            // and falls back). This is intentional: a fresh install shouldn't
-            // require relay config.
-            if (RelayEngine.initialize()) {
-                SystemLogger.info("OmegaRelay engine initialized.")
-            } else {
-                SystemLogger.info("OmegaRelay engine not configured (no omega-relay.conf).")
-            }
 
             // Mount the SOTER forge on the on-demand soterserver process. The supervisor
             // binds and (re)injects on its own thread, returning at once so it never blocks the
