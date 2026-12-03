@@ -14,7 +14,6 @@ import org.bouncycastle.asn1.ASN1Integer
 import org.bouncycastle.asn1.DEROctetString
 import org.bouncycastle.asn1.DERSequence
 import org.matrix.TEESimulator.attestation.DeviceAttestationService
-import org.matrix.TEESimulator.config.BootStateManager
 import org.matrix.TEESimulator.config.ConfigurationManager
 import org.matrix.TEESimulator.logging.SystemLogger
 import org.w3c.dom.Element
@@ -39,7 +38,12 @@ object AndroidDeviceUtils {
      * 2. From a cached TEE attestation record.
      * 3. As a randomly generated 32-byte value (fallback).
      */
-    val bootKey: ByteArray by lazy {
+    val bootKey: ByteArray
+        get() =
+            currentBootProperty("ro.boot.vbmeta.public_key_digest")
+                ?: bootKeyFallback
+
+    private val bootKeyFallback: ByteArray by lazy {
         initializeBootProperty(
             propertyName = "ro.boot.vbmeta.public_key_digest",
             attestationValueProvider = {
@@ -57,7 +61,12 @@ object AndroidDeviceUtils {
      * 2. From a cached TEE attestation record.
      * 3. As a randomly generated 32-byte value (fallback).
      */
-    val bootHash: ByteArray by lazy {
+    val bootHash: ByteArray
+        get() =
+            currentBootProperty("ro.boot.vbmeta.digest")
+                ?: bootHashFallback
+
+    private val bootHashFallback: ByteArray by lazy {
         initializeBootProperty(
             propertyName = "ro.boot.vbmeta.digest",
             attestationValueProvider = {
@@ -96,6 +105,20 @@ object AndroidDeviceUtils {
      * @param expectedSize The expected length of the byte array (e.g., 32 for a SHA-256 digest).
      * @return The resulting byte array for the property.
      */
+    /**
+     * Reads a boot property at the moment of the attestation. The value can appear later than the
+     * daemon: on this device the bootloader property was readable after the first key generation,
+     * while the cached TEE hash from an earlier boot was 029556be... and the live vbmeta digest is
+     * baf1a7b6.... A lazy value therefore attests the stale hash and Bootloader reports an
+     * attested-vs-runtime mismatch.
+     */
+    private fun currentBootProperty(propertyName: String): ByteArray? =
+        getProperty(propertyName, 32)?.also {
+            persistToFile(propertyName, it)
+            if (propertyName == "ro.boot.vbmeta.digest") bootHashSource = "system-prop"
+            else bootKeySource = "system-prop"
+        }
+
     private fun initializeBootProperty(
         propertyName: String,
         attestationValueProvider: () -> ByteArray?,
@@ -113,7 +136,6 @@ object AndroidDeviceUtils {
             attestationValueProvider()?.let {
                 SystemLogger.debug("Using $propertyName from TEE attestation: ${it.toHex()}")
                 recordSource("tee-attestation")
-                setBootProperty(propertyName, it)
                 persistToFile(propertyName, it)
                 return it
             }
@@ -124,14 +146,12 @@ object AndroidDeviceUtils {
         readFromFile(propertyName, expectedSize)?.let {
             SystemLogger.debug("Using $propertyName from persistent file: ${it.toHex()}")
             recordSource("persistent-file")
-            setBootProperty(propertyName, it)
             return it
         }
 
         return generateRandomBytes(expectedSize).also {
             SystemLogger.debug("Using randomly generated $propertyName: ${it.toHex()}")
             recordSource("random-fallback")
-            setBootProperty(propertyName, it)
             persistToFile(propertyName, it)
         }
     }
@@ -181,14 +201,6 @@ object AndroidDeviceUtils {
         } catch (e: Exception) {
             SystemLogger.error("Failed to set '$name' property via resetprop.", e)
         }
-    }
-
-    private fun setBootProperty(name: String, bytes: ByteArray) {
-        if (!BootStateManager.shouldSpoofBootProps()) {
-            SystemLogger.info("Skipping system property '$name' because boot prop spoofing is disabled")
-            return
-        }
-        setProperty(name, bytes)
     }
 
     internal fun setProperty(name: String, value: String) {
