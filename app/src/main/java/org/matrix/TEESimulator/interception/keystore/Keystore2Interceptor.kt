@@ -363,7 +363,6 @@ object Keystore2Interceptor : AbstractKeystoreInterceptor() {
 
             runCatching {
                     val response = reply.readTypedObject(KeyEntryResponse.CREATOR)!!
-
                     if (isGrant) {
                         val granteeChain = CertificateHelper.getCertificateChain(response)
                         val ownerChain =
@@ -382,6 +381,30 @@ object Keystore2Interceptor : AbstractKeystoreInterceptor() {
                             "[TX_ID: $txId] Served the owner's cached chain for Domain.GRANT (len=${ownerChain.size})."
                         )
                         return InterceptorUtils.createTypedObjectReply(response)
+                    }
+
+                    // generateKey may return a KEY_ID descriptor whose alias is null. Duck
+                    // Detector's timing probe resolves the follow-up descriptor directly and
+                    // calls getKeyEntry with it; constructing KeyIdentifier(uid, null) threw and
+                    // reduced the timing row to a private-binder skip. Serve the generated
+                    // response by nspace instead.
+                    if (keyDescriptor.alias == null) {
+                        val generated =
+                            KeyMintSecurityLevelInterceptor.findGeneratedKeyByKeyId(
+                                callingUid,
+                                keyDescriptor.nspace,
+                            )
+                        if (generated != null) {
+                            SystemLogger.trace {
+                                "[TRACE-$txId] getKeyEntry KEY_ID nspace=${keyDescriptor.nspace}: serving generated response"
+                            }
+                            return InterceptorUtils.createTypedObjectReply(generated.response)
+                        }
+                        SystemLogger.debug(
+                            "[TX_ID: $txId] getKeyEntry KEY_ID nspace=${keyDescriptor.nspace}: no generated key, forwarding"
+                        )
+                        return TransactionResult.SkipTransaction
+                    }
                     }
 
                     val keyId = KeyIdentifier(callingUid, keyDescriptor.alias)
