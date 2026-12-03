@@ -1,3 +1,18 @@
+## TEESimulator-RS v6.2.2
+
+### KEY_ID follow-up descriptors
+
+`generateKey` can return a `KEY_ID` descriptor without an alias. Duck Detector's timing probe
+uses that descriptor directly for `getKeyEntry`; constructing `KeyIdentifier(uid, null)` threw
+before the timing measurement started. `getKeyEntry` now serves the generated response by
+`nspace`, or forwards when no generated key exists. This removes the private-binder timing skip
+without changing normal alias lookups.
+
+### Pairing
+
+The four TEE local-probe fixes from v6.2.1 remain. The RKP manufacturer comparison is handled by
+the PlayIntegrityFix per-process manufacturer target; it never writes a device-wide property.
+
 > [!NOTE]
 > The project is going through a heavy refactor at the moment, so public commits may lag behind for a while.
 
