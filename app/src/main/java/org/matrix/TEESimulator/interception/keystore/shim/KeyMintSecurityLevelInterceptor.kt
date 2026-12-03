@@ -1068,6 +1068,21 @@ class KeyMintSecurityLevelInterceptor(
 
         fun getPatchedChain(keyId: KeyIdentifier): Array<Certificate>? = patchedChains[keyId]
 
+        /**
+         * Finds the chain this process already signed for a key with the same leaf public key.
+         * A Domain.GRANT read is made by a UID outside target.txt, but keystore2 returns the
+         * owner's key; reusing the owner's exact chain keeps the owner and grantee narratives
+         * byte-identical. Patching the grantee copy independently would produce a different
+         * signature and serial, which the grant probes classify as a chain split.
+         */
+        fun findPatchedChainByLeafPublicKey(publicKey: java.security.PublicKey?): Array<Certificate>? {
+            val encoded = publicKey?.encoded ?: return null
+            return patchedChains.values.firstOrNull { chain ->
+                val leaf = chain.firstOrNull() as? java.security.cert.X509Certificate
+                leaf?.publicKey?.encoded?.contentEquals(encoded) == true
+            }
+        }
+
         fun isAttestationKey(keyId: KeyIdentifier): Boolean = attestationKeys.contains(keyId)
 
         fun cleanupKeyData(keyId: KeyIdentifier) {
