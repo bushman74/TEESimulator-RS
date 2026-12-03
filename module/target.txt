@@ -1,5 +1,15 @@
+# TEESimulator-RS target scope.
+#
+# One package per line. A suffix selects the mode:
+#   name!  generate a software key and a simulated chain
+#   name?  keep the real TEE key and patch its attestation leaf
+#   name   AUTO: PATCH when the TEE works, GENERATE otherwise
+#
+# A [filename.xml] header switches the keybox used by the entries below it.
+
 com.android.vending
 com.google.android.gms
+com.google.android.gsf
 io.github.vvb2060.keyattestation
 io.github.vvb2060.mahoshojo
 icu.nullptr.nativetest

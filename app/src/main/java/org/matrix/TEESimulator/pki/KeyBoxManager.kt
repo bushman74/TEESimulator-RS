@@ -3,9 +3,9 @@ package org.matrix.TEESimulator.pki
 import android.security.keystore.KeyProperties
 import java.io.File
 import java.io.StringReader
-import java.security.cert.X509Certificate
 import java.security.interfaces.ECPrivateKey
 import java.security.interfaces.RSAPrivateKey
+import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
 import org.matrix.TEESimulator.config.ConfigurationManager.CONFIG_PATH
 import org.matrix.TEESimulator.logging.SystemLogger
@@ -37,6 +37,8 @@ object KeyBoxManager {
     // Value: A map of all keys found in that file, keyed by their algorithm name (e.g., "EC",
     // "RSA").
     private val keyStoreCache = ConcurrentHashMap<String, Map<String, KeyBox>>()
+    private val provisioningCache =
+        ConcurrentHashMap<String, Optional<KeyboxProvisioning>>()
 
     /**
      * Retrieves a specific attestation key (KeyPair and Certificate Chain) for a given algorithm
@@ -54,38 +56,10 @@ object KeyBoxManager {
         // If it's not in the cache, the `getOrPut` block is executed to parse and store it.
         val keyMap =
             keyStoreCache.getOrPut(keyStoreFileName) { parseKeyStoreFile(keyStoreFileName) }
-        val keyBox = keyMap[algorithm]
-        if (keyBox != null) {
-            // Surface attestation cert serials on every fetch so a revoked/leaked keybox is
-            // obvious from logcat alone -- Google's CRL and Duck's "mass abuse" check both match
-            // by certificate serial (lowercase hex). Logged here rather than at parse time because
-            // the parse is cached and would emit at most once per boot.
-            val serials =
-                keyBox.certificates.joinToString(", ") { cert ->
-                    (cert as? X509Certificate)?.serialNumber?.toString(16) ?: "?"
-                }
-            SystemLogger.info(
-                "Using $algorithm keybox $keyStoreFileName; attestation cert serials (hex): $serials"
-            )
-        }
-        return keyBox
-    }
-
-    /**
-     * Retrieves any usable attestation key from a key store file, preferring EC.
-     *
-     * EC is the modern device-attestation key type and validly signs a leaf carrying either an EC
-     * or an RSA subject key. This is the fail-safe used when no algorithm-matching key exists, so
-     * patching can still re-root the chain under the keybox instead of leaking the device's real
-     * attestation.
-     *
-     * @param keyStoreFileName The name of the XML file (e.g., "keybox.xml").
-     * @return The preferred [KeyBox], or `null` if the file contains no usable key.
-     */
-    fun getAnyAttestationKey(keyStoreFileName: String): KeyBox? {
-        val keyMap =
-            keyStoreCache.getOrPut(keyStoreFileName) { parseKeyStoreFile(keyStoreFileName) }
-        return keyMap[KeyProperties.KEY_ALGORITHM_EC] ?: keyMap.values.firstOrNull()
+        SystemLogger.verbose(
+            "Fetching attestation key in $keyStoreFileName with $algorithm algorithm."
+        )
+        return keyMap[algorithm]
     }
 
     /**
@@ -96,7 +70,36 @@ object KeyBoxManager {
      *
      * @param keyStoreFileName The name of the file to remove from the cache (e.g., "keybox.xml").
      */
+    /**
+     * Retrieves any usable attestation key from a key store file, preferring EC. EC can sign a
+     * leaf with either an EC or an RSA subject key, so it is the safe fallback when the requested
+     * algorithm has no matching entry.
+     */
+    fun getAnyAttestationKey(keyStoreFileName: String): KeyBox? {
+        val keyMap =
+            keyStoreCache.getOrPut(keyStoreFileName) { parseKeyStoreFile(keyStoreFileName) }
+        return keyMap[KeyProperties.KEY_ALGORITHM_EC] ?: keyMap.values.firstOrNull()
+    }
+
+    /**
+     * The RKP provisioning identity recorded by the first key in [keyStoreFileName], cached with
+     * the parsed keybox. A factory keybox has no provisioning extension, so this returns null.
+     */
+    fun getProvisioning(keyStoreFileName: String): KeyboxProvisioning? =
+        provisioningCache
+            .computeIfAbsent(keyStoreFileName) {
+                val keyMap =
+                    keyStoreCache.getOrPut(keyStoreFileName) {
+                        parseKeyStoreFile(keyStoreFileName)
+                    }
+                Optional.ofNullable(
+                    keyMap.values.firstOrNull()?.let { KeyboxProvisioning.read(it.certificates) }
+                )
+            }
+            .orElse(null)
+
     fun invalidateCache(keyStoreFileName: String) {
+        provisioningCache.remove(keyStoreFileName)
         // ConcurrentHashMap.remove returns the value if it existed, or null if it didn't.
         if (keyStoreCache.remove(keyStoreFileName) != null) {
             SystemLogger.info("Invalidated cache for key store file: $keyStoreFileName")

@@ -17,6 +17,7 @@ import org.matrix.TEESimulator.interception.soter.SoterProcessSupervisor
 import org.matrix.TEESimulator.logging.SystemLogger
 import org.matrix.TEESimulator.pki.NativeCertGen
 import org.matrix.TEESimulator.util.AndroidDeviceUtils
+import org.matrix.TEESimulator.util.GmsUncertifiedCache
 
 /**
  * Main application object for TEESimulator. This object manages the application's lifecycle,
@@ -25,6 +26,8 @@ import org.matrix.TEESimulator.util.AndroidDeviceUtils
 object App {
     // The delay in milliseconds before retrying to initialize the interceptor.
     private const val RETRY_DELAY_MS = 1000L
+
+    lateinit var appContext: Context
 
     /**
      * The main entry point of the TEESimulator application.
@@ -41,6 +44,7 @@ object App {
 
         try {
             val systemContext = prepareEnvironment()
+            appContext = systemContext
 
             // Spoof boot-state props before any hook attaches, so keystore2's
             // cached snapshot reflects the spoofed values.
@@ -48,6 +52,9 @@ object App {
 
             // Load the package configuration.
             ConfigurationManager.initialize()
+            // A cached Play Protect verdict survives keybox/fingerprint changes. Drop it once per
+            // boot so the next GMS checkin sees the current configuration instead of a stale row.
+            GmsUncertifiedCache.clearAsync("daemon startup")
 
             // Initialize and start the appropriate keystore interceptors.
             initializeInterceptors()
@@ -64,7 +71,9 @@ object App {
             NativeCertGen.initialize("/data/adb/modules/tricky_store/libcertgen.so")
 
             // Mount the SOTER forge on the on-demand soterserver process. The supervisor
-            // binds and (re)injects on its own thread, returning at once so it never blocks the loop.
+            // binds and (re)injects on its own thread, returning at once so it never blocks the
+            // loop; the first bind is deferred until sys.boot_completed so the boot window is
+            // never disturbed (issue #48).
             SoterProcessSupervisor.start(systemContext)
 
             // This starts the message queue processing. It blocks here indefinitely

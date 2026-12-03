@@ -8,61 +8,25 @@ import android.hardware.security.keymint.KeyParameterValue
 import android.hardware.security.keymint.KeyPurpose
 import android.hardware.security.keymint.PaddingMode
 import android.hardware.security.keymint.Tag
-import android.os.Build
 import android.os.ServiceSpecificException
-import android.os.SystemProperties
+import java.util.concurrent.locks.LockSupport
 import android.system.keystore2.IKeystoreOperation
 import android.system.keystore2.KeyParameters
 import java.security.KeyPair
 import java.security.Signature
 import java.security.SignatureException
-import java.util.concurrent.locks.LockSupport
 import javax.crypto.Cipher
 import org.matrix.TEESimulator.attestation.KeyMintAttestation
 import org.matrix.TEESimulator.logging.KeyMintParameterLogger
 import org.matrix.TEESimulator.logging.SystemLogger
 
-/**
- * Mirrors the per-vendor TEE quirk that Duck Detector's OperationErrorPathProbe checks: real
- * Samsung and Xiaomi-MTK TrustZone return success for updateAad on a non-AEAD operation, while
- * every other vendor rejects it with a service-specific INVALID_TAG. The module reads the same
- * device-identity fields the probe reads, so a forged software operation answers exactly as that
- * vendor's real TEE would.
- */
-internal object VendorQuirks {
-    private val UPDATE_AAD_ALLOWS_SUCCESS = setOf("samsung")
-    private val XIAOMI_BRANDS = setOf("xiaomi", "redmi", "poco")
-
-    fun nonAeadUpdateAadSucceeds(): Boolean {
-        val manufacturer = Build.MANUFACTURER.lowercase()
-        val brand = Build.BRAND.lowercase()
-        if (manufacturer in UPDATE_AAD_ALLOWS_SUCCESS || brand in UPDATE_AAD_ALLOWS_SUCCESS) {
-            return true
-        }
-        if (manufacturer != "xiaomi" && brand !in XIAOMI_BRANDS) return false
-        return isMediaTek()
-    }
-
-    private fun isMediaTek(): Boolean {
-        val roHardware = SystemProperties.get("ro.hardware", "")
-        return roHardware.startsWith("mt") || Build.HARDWARE.startsWith("mt", ignoreCase = true)
-    }
-}
-
 private sealed interface CryptoPrimitive {
     fun updateAad(aadInput: ByteArray?) {
-        // Real Samsung / Xiaomi-MTK TEEs accept updateAad on non-AEAD ops; others reject it.
-        if (!VendorQuirks.nonAeadUpdateAadSucceeds()) {
-            throw ServiceSpecificException(KeystoreErrorCodes.invalidTag)
-        }
+        throw ServiceSpecificException(KeystoreErrorCodes.invalidTag)
     }
-
     fun update(data: ByteArray?): ByteArray?
-
     fun finish(data: ByteArray?, signature: ByteArray?): ByteArray?
-
     fun abort()
-
     fun getBeginParameters(): Array<KeyParameter>? = null
 }
 
@@ -100,13 +64,21 @@ private object JcaAlgorithmMapper {
                         "Unsupported cipher algorithm: ${params.algorithm}",
                     )
             }
+        // KeyMint block modes only apply to AES. Apps can still generate RSA
+        // keys with BLOCK_MODE tags (e.g. CBC), but JCA only exposes RSA as
+        // "RSA/ECB/<padding>", so "RSA/CBC/PKCS1Padding" throws
+        // NoSuchAlgorithmException and the operation fails.
         val blockMode =
-            when (params.blockMode.firstOrNull()) {
-                BlockMode.ECB -> "ECB"
-                BlockMode.CBC -> "CBC"
-                BlockMode.CTR -> "CTR"
-                BlockMode.GCM -> "GCM"
-                else -> "ECB"
+            if (params.algorithm == Algorithm.RSA) {
+                "ECB"
+            } else {
+                when (params.blockMode.firstOrNull()) {
+                    BlockMode.ECB -> "ECB"
+                    BlockMode.CBC -> "CBC"
+                    BlockMode.CTR -> "CTR"
+                    BlockMode.GCM -> "GCM"
+                    else -> "ECB"
+                }
             }
         val padding =
             when (params.padding.firstOrNull()) {
@@ -120,8 +92,16 @@ private object JcaAlgorithmMapper {
         return "$keyAlgo/$blockMode/$padding"
     }
 
+    /**
+     * Maps KeyMint [Digest] integer constants to standard JCA message digest algorithm names
+     * for RSA-OAEP and MGF1 configurations.
+     *
+     * @param digest KeyMint digest integer constant, or null.
+     * @return Standard JCA algorithm name (e.g., "SHA-1", "SHA-256", "MD5").
+     */
     fun mapOaepDigest(digest: Int?): String =
         when (digest) {
+            Digest.MD5 -> "MD5"
             Digest.SHA1 -> "SHA-1"
             Digest.SHA_2_224 -> "SHA-224"
             Digest.SHA_2_256 -> "SHA-256"
@@ -172,16 +152,10 @@ private class Verifier(keyPair: KeyPair, params: KeyMintAttestation) : CryptoPri
     override fun finish(data: ByteArray?, signature: ByteArray?): ByteArray? {
         if (data != null) update(data)
         if (signature == null) {
-            throw ServiceSpecificException(
-                KeystoreErrorCodes.verificationFailed,
-                "Signature to verify is null",
-            )
+            throw ServiceSpecificException(KeystoreErrorCodes.verificationFailed, "Signature to verify is null")
         }
         if (!this.signature.verify(signature)) {
-            throw ServiceSpecificException(
-                KeystoreErrorCodes.verificationFailed,
-                "Signature verification failed",
-            )
+            throw ServiceSpecificException(KeystoreErrorCodes.verificationFailed, "Signature verification failed")
         }
         return null
     }
@@ -193,7 +167,7 @@ private class CipherPrimitive(
     cryptoKey: java.security.Key,
     params: KeyMintAttestation,
     private val opMode: Int,
-    txId: Long,
+    private val txId: Long,
 ) : CryptoPrimitive {
     private val isAead = params.blockMode.firstOrNull() == BlockMode.GCM
     private val cipher: Cipher =
@@ -205,10 +179,11 @@ private class CipherPrimitive(
                 init(opMode, cryptoKey, javax.crypto.spec.IvParameterSpec(nonce))
             } else if (params.padding.firstOrNull() == PaddingMode.RSA_OAEP) {
                 val mainDigest = JcaAlgorithmMapper.mapOaepDigest(params.digest.firstOrNull())
+                // Per KeyMint AIDL Tag::RSA_OAEP_MGF_DIGEST, omitted MGF1 digest defaults to SHA-1
                 val mgfDigest =
-                    params.rsaOaepMgfDigest.firstOrNull()?.let {
-                        JcaAlgorithmMapper.mapOaepDigest(it)
-                    } ?: mainDigest
+                    JcaAlgorithmMapper.mapOaepDigest(
+                        params.rsaOaepMgfDigest.firstOrNull() ?: Digest.SHA1
+                    )
                 init(
                     opMode,
                     cryptoKey,
@@ -229,12 +204,7 @@ private class CipherPrimitive(
         }
 
     override fun updateAad(aadInput: ByteArray?) {
-        if (!isAead) {
-            if (!VendorQuirks.nonAeadUpdateAadSucceeds()) {
-                throw ServiceSpecificException(KeystoreErrorCodes.invalidTag)
-            }
-            return
-        }
+        if (!isAead) throw ServiceSpecificException(KeystoreErrorCodes.invalidTag)
         if (aadInput != null) cipher.updateAAD(aadInput)
     }
 
@@ -279,53 +249,6 @@ private class KeyAgreementPrimitive(keyPair: KeyPair) : CryptoPrimitive {
     override fun abort() {}
 }
 
-private class MacPrimitive(
-    secretKey: javax.crypto.SecretKey,
-    private val params: KeyMintAttestation,
-    private val txId: Long,
-) : CryptoPrimitive {
-    private val mac: javax.crypto.Mac =
-        javax.crypto.Mac.getInstance(JcaAlgorithmMapper.mapMacAlgorithm(params)).apply {
-            init(secretKey)
-        }
-
-    override fun update(data: ByteArray?): ByteArray? {
-        if (data != null) mac.update(data)
-        return null
-    }
-
-    override fun finish(data: ByteArray?, signature: ByteArray?): ByteArray? {
-        if (data != null) mac.update(data)
-        val full = mac.doFinal()
-        // Tag.MAC_LENGTH is optional on the AndroidKeyStore Mac SPI; default to the
-        // full digest length so real Mac use keeps working when it is omitted.
-        val tagBytes = (params.macLength ?: (full.size * 8)) / 8
-        val tag = full.copyOf(tagBytes)
-        if (params.purpose.firstOrNull() == KeyPurpose.VERIFY) {
-            if (signature == null) {
-                throw ServiceSpecificException(
-                    KeystoreErrorCodes.verificationFailed,
-                    "MAC to verify is null",
-                )
-            }
-            if (!java.security.MessageDigest.isEqual(tag, signature)) {
-                throw ServiceSpecificException(
-                    KeystoreErrorCodes.verificationFailed,
-                    "MAC verification failed",
-                )
-            }
-            return null
-        }
-        SystemLogger.debug {
-            "[SoftwareOp TX_ID: $txId] hmac-op digest=${params.digest.firstOrNull()} " +
-                "macLen=${params.macLength} tag=${tag.size}B result=ok"
-        }
-        return tag
-    }
-
-    override fun abort() {}
-}
-
 class SoftwareOperation(
     private val txId: Long,
     keyPair: KeyPair?,
@@ -334,8 +257,7 @@ class SoftwareOperation(
     private val latencyFloorMs: Long = 0L,
 ) {
     private val primitive: CryptoPrimitive
-    @Volatile
-    var finalized = false
+    @Volatile var finalized = false
         private set
 
     var onFinishCallback: (() -> Unit)? = null
@@ -352,137 +274,46 @@ class SoftwareOperation(
         val purposeName = KeyMintParameterLogger.purposeNames[purpose] ?: "UNKNOWN"
         SystemLogger.debug("[SoftwareOp TX_ID: $txId] Initializing for purpose: $purposeName.")
 
-        if (purpose == null) {
-            // Defensive: if params somehow restored without a PURPOSE tag
-            // (corrupt v2 metadata, mismatched authorizations array on load,
-            // or future format drift) the original code crashed with NPE
-            // because Signer/Verifier/Cipher all dereference keyPair!!
-            // before checking purpose. Surface a clean keystore error
-            // instead so callers see a normal-looking operation failure
-            // they can recover from rather than the process appearing to
-            // silently corrupt their session.
-            SystemLogger.warning(
-                "[SoftwareOp TX_ID: $txId] Purpose missing on restored key " +
-                    "(authorizations=${params.purpose}, keyPair=${if (keyPair != null) "present" else "null"}, " +
-                    "secretKey=${if (secretKey != null) "present" else "null"}). " +
-                    "Returning unsupportedPurpose."
-            )
-            throw ServiceSpecificException(
-                KeystoreErrorCodes.unsupportedPurpose,
-                "Restored key has no PURPOSE authorization",
-            )
-        }
-
         primitive =
-            if (params.algorithm == Algorithm.HMAC) {
-                // An HMAC key is symmetric (secretKey set, keyPair null), so it must
-                // not fall through to the purpose-keyed Signer/Verifier paths, which
-                // require a keyPair. secretKey is populated at HMAC keygen and restore,
-                // so the throw is a defensive floor, not a live path.
-                MacPrimitive(
-                    secretKey
-                        ?: throw ServiceSpecificException(
-                            KeystoreErrorCodes.invalidArgument,
-                            "[SoftwareOp TX_ID: $txId] HMAC op but secretKey null",
-                        ),
-                    params,
-                    txId,
-                )
-            } else {
-                when (purpose) {
-                    KeyPurpose.SIGN -> {
-                        val kp =
-                            keyPair
-                                ?: throw ServiceSpecificException(
-                                    KeystoreErrorCodes.invalidArgument,
-                                    "[SoftwareOp TX_ID: $txId] SIGN requested but keyPair is null",
-                                )
-                        Signer(kp, params)
-                    }
-                    KeyPurpose.VERIFY -> {
-                        val kp =
-                            keyPair
-                                ?: throw ServiceSpecificException(
-                                    KeystoreErrorCodes.invalidArgument,
-                                    "[SoftwareOp TX_ID: $txId] VERIFY requested but keyPair is null",
-                                )
-                        Verifier(kp, params)
-                    }
-                    KeyPurpose.ENCRYPT -> {
-                        val key: java.security.Key =
-                            secretKey
-                                ?: keyPair?.public
-                                ?: throw ServiceSpecificException(
-                                    KeystoreErrorCodes.unsupportedPurpose,
-                                    "[SoftwareOp TX_ID: $txId] ENCRYPT requires either secretKey or keyPair.public",
-                                )
-                        CipherPrimitive(key, params, Cipher.ENCRYPT_MODE, txId)
-                    }
-                    KeyPurpose.DECRYPT -> {
-                        val key: java.security.Key =
-                            secretKey
-                                ?: keyPair?.private
-                                ?: throw ServiceSpecificException(
-                                    KeystoreErrorCodes.unsupportedPurpose,
-                                    "[SoftwareOp TX_ID: $txId] DECRYPT requires either secretKey or keyPair.private",
-                                )
-                        CipherPrimitive(key, params, Cipher.DECRYPT_MODE, txId)
-                    }
-                    KeyPurpose.AGREE_KEY -> {
-                        val kp =
-                            keyPair
-                                ?: throw ServiceSpecificException(
-                                    KeystoreErrorCodes.invalidArgument,
-                                    "[SoftwareOp TX_ID: $txId] AGREE_KEY requested but keyPair is null",
-                                )
-                        KeyAgreementPrimitive(kp)
-                    }
-                    else ->
-                        throw ServiceSpecificException(
-                            KeystoreErrorCodes.unsupportedPurpose,
-                            "Unsupported operation purpose: $purpose",
-                        )
+            when (purpose) {
+                KeyPurpose.SIGN -> Signer(keyPair!!, params)
+                KeyPurpose.VERIFY -> Verifier(keyPair!!, params)
+                KeyPurpose.ENCRYPT -> {
+                    val key: java.security.Key = secretKey ?: keyPair!!.public
+                    CipherPrimitive(key, params, Cipher.ENCRYPT_MODE, txId)
                 }
+                KeyPurpose.DECRYPT -> {
+                    val key: java.security.Key = secretKey ?: keyPair!!.private
+                    CipherPrimitive(key, params, Cipher.DECRYPT_MODE, txId)
+                }
+                KeyPurpose.AGREE_KEY -> KeyAgreementPrimitive(keyPair!!)
+                else ->
+                    throw ServiceSpecificException(
+                        KeystoreErrorCodes.unsupportedPurpose,
+                        "Unsupported operation purpose: $purpose",
+                    )
             }
     }
 
     private fun checkActive() {
         if (finalized) {
-            SystemLogger.debug(
-                "[SoftwareOp TX_ID: $txId] Rejected: operation already finalized (pruned or completed)"
-            )
+            SystemLogger.debug("[SoftwareOp TX_ID: $txId] Rejected: operation already finalized (pruned or completed)")
             throw ServiceSpecificException(KeystoreErrorCodes.invalidOperationHandle)
         }
     }
 
     private fun checkInputLength(data: ByteArray?) {
         if (data != null && data.size > MAX_RECEIVE_DATA) {
-            SystemLogger.info(
-                "[SoftwareOp TX_ID: $txId] Input too large: ${data.size} > $MAX_RECEIVE_DATA, throwing TOO_MUCH_DATA(${KeystoreErrorCodes.tooMuchData})"
-            )
+            SystemLogger.info("[SoftwareOp TX_ID: $txId] Input too large: ${data.size} > $MAX_RECEIVE_DATA, throwing TOO_MUCH_DATA(${KeystoreErrorCodes.tooMuchData})")
             throw ServiceSpecificException(KeystoreErrorCodes.tooMuchData)
         }
     }
 
     fun updateAad(aadInput: ByteArray?) {
-        SystemLogger.info(
-            "[SoftwareOp TX_ID: $txId] updateAad() ENTRY inputSize=${aadInput?.size ?: 0} primitive=${primitive::class.simpleName}"
-        )
+        SystemLogger.debug("[SoftwareOp TX_ID: $txId] updateAad() inputSize=${aadInput?.size ?: 0}")
         checkActive()
         checkInputLength(aadInput)
-        try {
-            primitive.updateAad(aadInput)
-            SystemLogger.info(
-                "[SoftwareOp TX_ID: $txId] updateAad() RETURNED_NORMALLY (unexpected for non-AEAD)"
-            )
-        } catch (throwable: Throwable) {
-            val top = throwable.stackTrace.firstOrNull()?.toString() ?: "<no-frame>"
-            val code = (throwable as? ServiceSpecificException)?.errorCode
-            SystemLogger.info(
-                "[SoftwareOp TX_ID: $txId] updateAad() THREW class=${throwable::class.java.name} code=$code msg=${throwable.message} top=$top"
-            )
-            throw throwable
-        }
+        primitive.updateAad(aadInput)
     }
 
     fun update(data: ByteArray?): ByteArray? {
@@ -528,18 +359,13 @@ class SoftwareOperation(
         SystemLogger.debug("[SoftwareOp TX_ID: $txId] Operation aborted.")
     }
 
-    private fun mapToServiceSpecificException(e: Exception): ServiceSpecificException =
-        when (e) {
-            is SignatureException ->
-                ServiceSpecificException(KeystoreErrorCodes.verificationFailed, e.message)
-            is javax.crypto.BadPaddingException ->
-                ServiceSpecificException(KeystoreErrorCodes.invalidArgument, e.message)
-            is javax.crypto.IllegalBlockSizeException ->
-                ServiceSpecificException(KeystoreErrorCodes.invalidInputLength, e.message)
-            is java.security.InvalidKeyException ->
-                ServiceSpecificException(KeystoreErrorCodes.incompatibleKey, e.message)
-            else -> ServiceSpecificException(KeystoreErrorCodes.unknownError, e.message)
-        }
+    private fun mapToServiceSpecificException(e: Exception): ServiceSpecificException = when (e) {
+        is SignatureException -> ServiceSpecificException(KeystoreErrorCodes.verificationFailed, e.message)
+        is javax.crypto.BadPaddingException -> ServiceSpecificException(KeystoreErrorCodes.invalidArgument, e.message)
+        is javax.crypto.IllegalBlockSizeException -> ServiceSpecificException(KeystoreErrorCodes.invalidInputLength, e.message)
+        is java.security.InvalidKeyException -> ServiceSpecificException(KeystoreErrorCodes.incompatibleKey, e.message)
+        else -> ServiceSpecificException(KeystoreErrorCodes.unknownError, e.message)
+    }
 
     companion object {
         private const val MAX_RECEIVE_DATA = 0x8000
@@ -607,6 +433,10 @@ internal object KeystoreErrorCodes {
         resolveField("android.hardware.security.keymint.ErrorCode", "INCOMPATIBLE_BLOCK_MODE", -8)
     }
 
+    val unsupportedPaddingMode: Int by lazy {
+        resolveField("android.hardware.security.keymint.ErrorCode", "UNSUPPORTED_PADDING_MODE", -10)
+    }
+
     val incompatiblePaddingMode: Int by lazy {
         resolveField("android.hardware.security.keymint.ErrorCode", "INCOMPATIBLE_PADDING_MODE", -11)
     }
@@ -615,16 +445,25 @@ internal object KeystoreErrorCodes {
         resolveField("android.hardware.security.keymint.ErrorCode", "INCOMPATIBLE_DIGEST", -13)
     }
 
+    val incompatibleMgfDigest: Int by lazy {
+        resolveField("android.hardware.security.keymint.ErrorCode", "INCOMPATIBLE_MGF_DIGEST", -78)
+    }
+
+    val unsupportedMgfDigest: Int by lazy {
+        resolveField("android.hardware.security.keymint.ErrorCode", "UNSUPPORTED_MGF_DIGEST", -79)
+    }
+
     val invalidMacLength: Int by lazy {
         resolveField("android.hardware.security.keymint.ErrorCode", "INVALID_MAC_LENGTH", -57)
     }
 
     fun resolveField(className: String, fieldName: String, fallback: Int): Int =
-        runCatching { Class.forName(className).getField(fieldName).getInt(null) }
-            .getOrElse {
-                SystemLogger.debug("Resolved $className.$fieldName via fallback: $fallback")
-                fallback
-            }
+        runCatching {
+            Class.forName(className).getField(fieldName).getInt(null)
+        }.getOrElse {
+            SystemLogger.debug("Resolved $className.$fieldName via fallback: $fallback")
+            fallback
+        }
 }
 
 class SoftwareOperationBinder(private val operation: SoftwareOperation) :
@@ -632,19 +471,7 @@ class SoftwareOperationBinder(private val operation: SoftwareOperation) :
 
     @Synchronized
     override fun updateAad(aadInput: ByteArray?) {
-        SystemLogger.info(
-            "[SoftwareOpBinder] updateAad() ENTRY callingUid=${android.os.Binder.getCallingUid()} size=${aadInput?.size ?: 0}"
-        )
-        try {
-            operation.updateAad(aadInput)
-            SystemLogger.info("[SoftwareOpBinder] updateAad() RETURNED_NORMALLY")
-        } catch (throwable: Throwable) {
-            val code = (throwable as? ServiceSpecificException)?.errorCode
-            SystemLogger.info(
-                "[SoftwareOpBinder] updateAad() PROPAGATING class=${throwable::class.java.name} code=$code msg=${throwable.message}"
-            )
-            throw throwable
-        }
+        operation.updateAad(aadInput)
     }
 
     @Synchronized

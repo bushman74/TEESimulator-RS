@@ -11,7 +11,7 @@
 ---
 
 > [!NOTE]
-> This is a fork of [JingMatrix/TEESimulator](https://github.com/JingMatrix/TEESimulator). It adds certificate generation written in Rust, generated keys that survive reboots, and attestation behavior that matches stock Android. See the upstream repo for the original project.
+> This is a maintained fork of [JingMatrix/TEESimulator](https://github.com/JingMatrix/TEESimulator), combining the Enginex0/TEESimulator-RS tree with the Andrea-lyz fixes and the open upstream pull requests. It keeps the local TEESimulator design: certificate generation in Rust, keys that survive reboots, and attestation records that match stock Android.
 
 ## What it does
 
@@ -67,6 +67,15 @@ It replaces TrickyStore and its forks completely. It reads config from the same 
 **Keys that survive reboots.** Generated keys are written to disk and stay valid after a restart. File locking stops two writers from corrupting the store.
 
 **Per-app rate limit.** Each app may request at most 2 hardware-backed keys per 30 seconds, and only 2 at a time. Past that, it receives a software-only certificate.
+
+## Changes in this fork
+
+- Android 17 / KeyMint 5 parsing tolerates `ML_DSA_VARIANT` and unknown EC curves; no ML-DSA key is forged.
+- AVB metadata is read from the `vbmeta` partition when `ro.boot.vbmeta.*` is absent.
+- A software `ATTEST_KEY` is generated when a designated attestation key is TEE-backed, so GENERATE does not fall through to an unlocked/zero certificate.
+- RSA software attestations can be signed by an EC-only keybox. The signature algorithm follows the keybox key; the subject key stays RSA.
+- Play Protect's GMS `uncertified_status` cache row is cleared when `target.txt`, `security_patch.txt` or the keybox changes, so the next checkin re-evaluates the current configuration.
+- The attestation identity tags (`brand`, `device`, `product`, `manufacturer`) are taken from the selected keybox's RKP provisioning record for `target.txt` apps only. No system property is changed, so vendor HALs (camera, biometrics) keep the real device identity.
 
 ## Configuration
 
