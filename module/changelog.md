@@ -1,3 +1,22 @@
+## TEESimulator-RS v6.2.1
+
+### TEE local-probe fixes
+
+- `Domain.GRANT` reads from an untargeted isolated UID now reuse the exact owner chain
+  (matched by leaf public key) instead of independently patching the grantee copy. The
+  different signature and serial had produced a chain-split finding.
+- `ImportKey` no longer serves a retained pre-import chain. The imported marker certificate
+  is returned unchanged.
+- `updateSubcomponent` drops cached patched chains after replacing
+  `metadata.certificateChain`, so `getKeyEntry` patches the new chain instead of the stale
+  pre-update response.
+
+### Pairing
+
+This release fixes four of the six local TEE indicators. The RKP-manufacturer comparison
+still needs the per-process manufacturer identity in the PlayIntegrityFix fork; it is not a
+system property in either project.
+
 ## TEESimulator-RS v6.2.0
 
 This release removes the relay solution and makes keybox identity an attestation-record
