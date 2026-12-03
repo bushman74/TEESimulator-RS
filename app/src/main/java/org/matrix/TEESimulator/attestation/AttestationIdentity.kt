@@ -2,6 +2,7 @@ package org.matrix.TEESimulator.attestation
 
 import java.nio.charset.StandardCharsets
 import org.bouncycastle.asn1.ASN1OctetString
+import org.bouncycastle.asn1.ASN1TaggedObject
 import org.bouncycastle.asn1.DEROctetString
 import org.bouncycastle.asn1.DERTaggedObject
 import org.matrix.TEESimulator.config.ConfigurationManager
@@ -94,7 +95,7 @@ object AttestationIdentity {
      * one tag was rewritten. The list is mutated in place.
      */
     fun replaceInAuthorizationList(
-        list: MutableMap<Int, DERTaggedObject>,
+        list: MutableMap<Int, ASN1TaggedObject>,
         values: Values,
         uid: Int,
         mode: String,
