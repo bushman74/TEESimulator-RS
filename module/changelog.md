@@ -1,3 +1,32 @@
+## TEESimulator-RS v6.2.0
+
+This release removes the relay solution and makes keybox identity an attestation-record
+decision for the apps in `target.txt`.
+
+### Relay removal
+- Removed the `OmegaRelay` server, Provider APK, protocol library, VPS installer, provider
+  module, `omega-relay.conf` template and the `OmegaRelay Consumer` module name.
+- Removed `Mode.RELAY`, the `@` target suffix, `RelayEngine`/`RelayClient`, the WebSocket and
+  msgpack dependencies, and their ProGuard rules.
+- The daemon is again a local TEESimulator-RS. `target.txt` accepts only bare names, `?` and `!`.
+
+### Keybox identity, target-scoped
+- Read the RKP provisioning record (`1.3.6.1.4.1.11129.2.1.30`) from the selected keybox. The
+  current Nothing keybox states `manufacturer=Nothing`.
+- In GENERATE and PATCH, replace the identity tags the caller requested (`brand`, `device`,
+  `product`, `manufacturer`) with the keybox values. Tags the caller did not request are not
+  added.
+- No `ro.product.*` or other system property is written. Vendor HALs, including the camera, keep
+  the real device identity; only the attestation record of target apps changes.
+- Per-package keybox scopes are honored: the identity is resolved from the keybox selected for
+  the calling UID.
+
+### Carried fixes
+- RSA software attestations can be signed by an EC-only keybox; the leaf subject key stays RSA.
+- GMS `uncertified_status` rows are cleared when `target.txt`, `security_patch.txt` or the
+  keybox changes.
+- AVB digest/source fallback from the `vbmeta` partition; designated attest-key generation fix.
+
 > [!NOTE]
 > The project is going through a heavy refactor at the moment, so public commits may lag behind for a while.
 

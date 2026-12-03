@@ -4,4 +4,4 @@ version=${REPLACEMEVER}
 versionCode=${REPLACEMEVERCODE}
 author=JingMatrix, Enginex0, Andrea-tb, bushman74
 description=Software simulation for Android hardware-backed key pairs with key attestation
-updateJson=
+updateJson=https://raw.githubusercontent.com/bushman74/TEESimulator-RS/main/module/update.json
