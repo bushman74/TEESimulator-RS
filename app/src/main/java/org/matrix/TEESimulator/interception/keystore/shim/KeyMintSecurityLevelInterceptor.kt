@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 import org.matrix.TEESimulator.attestation.AttestationBuilder
 import org.matrix.TEESimulator.attestation.AttestationConstants
+import org.matrix.TEESimulator.attestation.AttestationIdentity
 import org.matrix.TEESimulator.attestation.AttestationPatcher
 import org.matrix.TEESimulator.attestation.KeyMintAttestation
 import org.matrix.TEESimulator.config.ConfigurationManager
@@ -545,14 +546,6 @@ class KeyMintSecurityLevelInterceptor(
                 val forceGenerate =
                     oversized ||
                         ConfigurationManager.shouldGenerate(callingUid) ||
-                        // RELAY mode: only intercept TEE-level requests. Let
-                        // StrongBox calls flow to the device's real StrongBox
-                        // hardware — the remote provider can't sign StrongBox
-                        // attestation (it's a different security domain), and
-                        // returning a TEE-tier chain in answer to a StrongBox
-                        // request makes Duck-Detector-style tier checks fail.
-                        (ConfigurationManager.shouldRelay(callingUid) &&
-                            securityLevel != SecurityLevel.STRONGBOX) ||
                         (ConfigurationManager.shouldPatch(callingUid) && isAttestKeyRequest) ||
                         (attestationKey != null &&
                             isAttestationKey(KeyIdentifier(callingUid, attestationKey.alias)))
@@ -639,75 +632,27 @@ class KeyMintSecurityLevelInterceptor(
             return InterceptorUtils.createTypedObjectReply(metadata)
         }
 
-        // OmegaRelay placeholder path: when the caller is in RELAY mode the
-        // whole chain will be replaced by Device B's real-TEE response a few
-        // lines below, so the local cert-gen step doesn't need a keybox.xml.
-        // Generate a self-signed leaf so downstream code (parcel write,
-        // short-chain checks, persistence) has *some* keypair to work with.
-        // If RELAY then fails, we throw — falling back to a software chain
-        // signed by a missing keybox would leak attestation details and
-        // would not validate anyway.
-        val isRelay = ConfigurationManager.shouldRelay(callingUid) &&
-            parsedParams.attestationChallenge != null &&
-            !isAttestKeyRequest &&
-            // Same gate as above: don't relay StrongBox-tier requests.
-            // Without this guard, doSoftwareKeyGen would still try to swap
-            // when the caller asked for StrongBox but doSoftwareKeyGen got
-            // here through a non-RELAY path (e.g. AUTO falling back).
-            securityLevel != SecurityLevel.STRONGBOX
-
-        val keyData = if (isRelay) {
-            val kp = CertificateGenerator.generateSoftwareKeyPair(parsedParams)
-                ?: throw Exception("RELAY: failed to generate placeholder key pair.")
-            // BouncyCastle's no-challenge path produces a self-signed leaf
-            // which is exactly the placeholder we need.
-            val noChallengeParams = parsedParams.copy(attestationChallenge = null)
-            val placeholder = CertificateGenerator.generateCertificateChain(
-                callingUid, kp, null, noChallengeParams, securityLevel,
-            ) ?: throw Exception("RELAY: failed to generate placeholder leaf.")
-            AndroidPair(kp, placeholder)
-        } else if (NativeCertGen.isAvailable && attestationKey == null) {
-            generateAttestedKeyPairNative(callingUid, parsedParams)
-                ?: CertificateGenerator.generateAttestedKeyPair(
-                    callingUid, keyDescriptor.alias, attestationKey?.alias, parsedParams, securityLevel,
-                )
-        } else {
-            CertificateGenerator.generateAttestedKeyPair(
-                callingUid, keyDescriptor.alias, attestationKey?.alias, parsedParams, securityLevel,
-            )
-        } ?: throw Exception("Both native and BouncyCastle cert gen failed.")
-
-        // OmegaRelay: if the caller is in RELAY mode, swap the locally-signed
-        // chain for one signed by a remote real-TEE provider before we cache
-        // and reply. We do this here (not in onPostTransact's getKeyEntry path)
-        // because doSoftwareKeyGen short-circuits the response synchronously,
-        // so getKeyEntry never hits the wire for these aliases.
-        val finalChain: List<java.security.cert.Certificate> =
-            if (isRelay) {
-                val originalArray = keyData.second.toTypedArray()
-                val relayed = org.matrix.TEESimulator.relay.RelayEngine.relayCertChain(
-                    originalArray,
-                    parsedParams.attestationChallenge!!,
-                    parsedParams.attestationApplicationId,
-                )
-                if (relayed != null) {
-                    SystemLogger.info(
-                        "RELAY: installed remote chain (len=${relayed.size}) over placeholder for ${keyDescriptor.alias}"
+        val keyData =
+            if (NativeCertGen.isAvailable && attestationKey == null) {
+                generateAttestedKeyPairNative(callingUid, parsedParams)
+                    ?: CertificateGenerator.generateAttestedKeyPair(
+                        callingUid,
+                        keyDescriptor.alias,
+                        attestationKey?.alias,
+                        parsedParams,
+                        securityLevel,
                     )
-                    relayed.toList()
-                } else {
-                    // Placeholder leaf is self-signed and would obviously fail
-                    // validation; refuse instead so the app retries / falls
-                    // through to its own error path.
-                    throw Exception(
-                        "RELAY: relay failed for ${keyDescriptor.alias} and no local keybox to fall back to."
-                    )
-                }
             } else {
-                keyData.second
-            }
+                CertificateGenerator.generateAttestedKeyPair(
+                    callingUid,
+                    keyDescriptor.alias,
+                    attestationKey?.alias,
+                    parsedParams,
+                    securityLevel,
+                )
+            } ?: throw Exception("Both native and BouncyCastle cert gen failed.")
 
-        val response = buildKeyEntryResponse(callingUid, finalChain, parsedParams, keyDescriptor)
+        val response = buildKeyEntryResponse(callingUid, keyData.second, parsedParams, keyDescriptor)
         generatedKeys[keyId] = GeneratedKeyInfo(keyData.first, null, keyDescriptor.nspace, response, parsedParams)
         if (isAttestKeyRequest) attestationKeys.add(keyId)
 
@@ -722,7 +667,7 @@ class KeyMintSecurityLevelInterceptor(
             }
         }
 
-        val certChainCopy = finalChain.toList()
+        val certChainCopy = keyData.second.toList()
         persistExecutor.execute {
             GeneratedKeyPersistence.save(
                 keyId = keyId,
@@ -838,8 +783,10 @@ class KeyMintSecurityLevelInterceptor(
 
     private fun generateAttestedKeyPairNative(
         callingUid: Int,
-        params: KeyMintAttestation,
+        requestParams: KeyMintAttestation,
     ): AndroidPair<KeyPair, List<Certificate>>? {
+        // Keep native generation and BouncyCastle generation on the same effective identity.
+        val params = AttestationIdentity.applyTo(requestParams, callingUid)
         return runCatching {
             val algorithmName = when (params.algorithm) {
                 Algorithm.EC -> "EC"

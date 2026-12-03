@@ -69,11 +69,6 @@ dependencies {
     compileOnly(project(":stub"))
     compileOnly(libs.annotation)
     implementation(libs.bcpkix)
-
-    // OmegaRelay consumer side: msgpack codec + OkHttp WebSocket client.
-    // okio comes in transitively via okhttp.
-    implementation(libs.msgpack.core)
-    implementation(libs.okhttp)
     testImplementation(libs.junit)
 }
 

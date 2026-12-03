@@ -5,6 +5,7 @@ import java.io.File
 import java.io.StringReader
 import java.security.interfaces.ECPrivateKey
 import java.security.interfaces.RSAPrivateKey
+import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
 import org.matrix.TEESimulator.config.ConfigurationManager.CONFIG_PATH
 import org.matrix.TEESimulator.logging.SystemLogger
@@ -36,6 +37,8 @@ object KeyBoxManager {
     // Value: A map of all keys found in that file, keyed by their algorithm name (e.g., "EC",
     // "RSA").
     private val keyStoreCache = ConcurrentHashMap<String, Map<String, KeyBox>>()
+    private val provisioningCache =
+        ConcurrentHashMap<String, Optional<KeyboxProvisioning>>()
 
     /**
      * Retrieves a specific attestation key (KeyPair and Certificate Chain) for a given algorithm
@@ -78,7 +81,25 @@ object KeyBoxManager {
         return keyMap[KeyProperties.KEY_ALGORITHM_EC] ?: keyMap.values.firstOrNull()
     }
 
+    /**
+     * The RKP provisioning identity recorded by the first key in [keyStoreFileName], cached with
+     * the parsed keybox. A factory keybox has no provisioning extension, so this returns null.
+     */
+    fun getProvisioning(keyStoreFileName: String): KeyboxProvisioning? =
+        provisioningCache
+            .computeIfAbsent(keyStoreFileName) {
+                val keyMap =
+                    keyStoreCache.getOrPut(keyStoreFileName) {
+                        parseKeyStoreFile(keyStoreFileName)
+                    }
+                Optional.ofNullable(
+                    keyMap.values.firstOrNull()?.let { KeyboxProvisioning.read(it.certificates) }
+                )
+            }
+            .orElse(null)
+
     fun invalidateCache(keyStoreFileName: String) {
+        provisioningCache.remove(keyStoreFileName)
         // ConcurrentHashMap.remove returns the value if it existed, or null if it didn't.
         if (keyStoreCache.remove(keyStoreFileName) != null) {
             SystemLogger.info("Invalidated cache for key store file: $keyStoreFileName")

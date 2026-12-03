@@ -136,7 +136,7 @@ object AttestationPatcher {
             )
 
         // Create the new, patched attestation extension.
-        val patchedExtension = createPatchedAttestationExtension(parsedAttestation, uid)
+        val patchedExtension = createPatchedAttestationExtension(parsedAttestation, uid, keybox)
 
         // Copy all other extensions from the original certificate, except for the attestation.
         originalLeafHolder.extensions.extensionOIDs.forEach {
@@ -435,6 +435,14 @@ object AttestationPatcher {
                 softwareEnforcedCandidate
         }
 
+        val softwareEnforced =
+            allFields[AttestationConstants.KEY_DESCRIPTION_SOFTWARE_ENFORCED_INDEX] as ASN1Sequence
+        val softwareEnforcedMap = mutableMapOf<Int, ASN1TaggedObject>()
+        softwareEnforced.forEach { element ->
+            val taggedObject = element as ASN1TaggedObject
+            softwareEnforcedMap[taggedObject.tagNo] = taggedObject
+        }
+
         val teeEnforced =
             allFields[AttestationConstants.KEY_DESCRIPTION_TEE_ENFORCED_INDEX] as ASN1Sequence
 
@@ -449,12 +457,21 @@ object AttestationPatcher {
                 teeEnforcedMap[taggedObject.tagNo] = taggedObject
             }
         }
-        return ParsedAttestation(allFields, teeEnforcedMap, originalRootOfTrust)
+        return ParsedAttestation(
+            allFields,
+            softwareEnforcedMap,
+            teeEnforcedMap,
+            originalRootOfTrust,
+        )
     }
 
     /** Constructs a new, patched attestation extension using simulated device properties. */
-    private fun createPatchedAttestationExtension(parsed: ParsedAttestation, uid: Int): Extension {
-        val (allFields, teeEnforcedMap, originalRootOfTrust) = parsed
+    private fun createPatchedAttestationExtension(
+        parsed: ParsedAttestation,
+        uid: Int,
+        keybox: KeyBox,
+    ): Extension {
+        val (allFields, softwareEnforcedMap, teeEnforcedMap, originalRootOfTrust) = parsed
 
         SystemLogger.verbose {
             val formattedString =
@@ -481,10 +498,26 @@ object AttestationPatcher {
             }
         }
 
-        // Re-assemble the TEE enforced list from the map's values, sorting for DER compliance.
-        val sortedElements = teeEnforcedMap.values.sortedBy { it.tagNo }
-        val sortedTeeEnforced = DERSequence(sortedElements.toTypedArray())
+        // Rewrite the identity tags the caller requested to the identity stated by the keybox
+        // that signs this leaf. Replace-only: a tag the caller did not request is not added.
+        AttestationIdentity.valuesForKeybox(keybox)?.let { identity ->
+            AttestationIdentity.replaceInAuthorizationList(
+                softwareEnforcedMap,
+                identity,
+                uid,
+                "patch",
+            )
+            AttestationIdentity.replaceInAuthorizationList(teeEnforcedMap, identity, uid, "patch")
+        }
 
+        // Re-assemble both authorization lists, sorting for DER compliance.
+        val sortedSoftwareEnforced =
+            DERSequence(softwareEnforcedMap.values.sortedBy { it.tagNo }.toTypedArray())
+        val sortedTeeEnforced =
+            DERSequence(teeEnforcedMap.values.sortedBy { it.tagNo }.toTypedArray())
+
+        allFields[AttestationConstants.KEY_DESCRIPTION_SOFTWARE_ENFORCED_INDEX] =
+            sortedSoftwareEnforced
         allFields[AttestationConstants.KEY_DESCRIPTION_TEE_ENFORCED_INDEX] = sortedTeeEnforced
         val patchedSequence = DERSequence(allFields)
         SystemLogger.verbose {
@@ -500,6 +533,7 @@ object AttestationPatcher {
     /** Helper data class to hold the parsed components of an attestation extension. */
     private data class ParsedAttestation(
         val allFields: Array<ASN1Encodable>,
+        val softwareEnforcedMap: MutableMap<Int, ASN1TaggedObject>,
         val teeEnforcedMap: MutableMap<Int, ASN1TaggedObject>,
         val rootOfTrust: ASN1Encodable?,
     )
