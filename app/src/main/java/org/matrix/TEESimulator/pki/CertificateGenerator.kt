@@ -171,7 +171,16 @@ object CertificateGenerator {
                 Algorithm.RSA -> "RSA"
                 else -> throw IllegalArgumentException("Unsupported algorithm ID: $algorithm")
             }
-        return KeyBoxManager.getAttestationKey(keyboxFile, algorithmName)
+        val matching = KeyBoxManager.getAttestationKey(keyboxFile, algorithmName)
+        if (matching != null) return matching
+
+        // Many public keyboxes contain only an EC key. An EC key validly signs a leaf whose
+        // subject key is RSA, so fall back to any available key instead of failing with -75.
+        return KeyBoxManager.getAnyAttestationKey(keyboxFile)?.also {
+            SystemLogger.info(
+                "No $algorithmName attestation key in $keyboxFile; using the available keybox key"
+            )
+        }
             ?: throw android.os.ServiceSpecificException(
                 -75, // ATTESTATION_KEYS_NOT_PROVISIONED
                 "No attestation key for algorithm $algorithmName in $keyboxFile",

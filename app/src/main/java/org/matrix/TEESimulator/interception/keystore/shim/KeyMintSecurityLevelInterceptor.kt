@@ -847,7 +847,15 @@ class KeyMintSecurityLevelInterceptor(
                 else -> return null
             }
             val keyboxFile = ConfigurationManager.getKeyboxFileForUid(callingUid)
-            val keybox = KeyBoxManager.getAttestationKey(keyboxFile, algorithmName) ?: return null
+            val keybox =
+                KeyBoxManager.getAttestationKey(keyboxFile, algorithmName)
+                    ?: KeyBoxManager.getAnyAttestationKey(keyboxFile)?.also {
+                        SystemLogger.info(
+                            "No $algorithmName attestation key in $keyboxFile; " +
+                                "using the available keybox key for native cert generation"
+                        )
+                    }
+                    ?: return null
 
             val keyboxPrivateKeyBytes = keybox.keyPair.private.encoded
             val keyboxCertChainBytes = keybox.certificates
