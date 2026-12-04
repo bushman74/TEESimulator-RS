@@ -1077,10 +1077,20 @@ class KeyMintSecurityLevelInterceptor(
          */
         fun findPatchedChainByLeafPublicKey(publicKey: java.security.PublicKey?): Array<Certificate>? {
             val encoded = publicKey?.encoded ?: return null
-            return patchedChains.values.firstOrNull { chain ->
-                val leaf = chain.firstOrNull() as? java.security.cert.X509Certificate
-                leaf?.publicKey?.encoded?.contentEquals(encoded) == true
+            fun matches(chain: Array<Certificate>?): Boolean {
+                val leaf = chain?.firstOrNull() as? java.security.cert.X509Certificate
+                return leaf?.publicKey?.encoded?.contentEquals(encoded) == true
             }
+            patchedChains.values.firstOrNull(::matches)?.let { return it }
+            // The owner chain can be served from the generated/tee cache without ever entering
+            // patchedChains (for example a KEY_ID read with a null alias). Search those caches too,
+            // otherwise the grantee path still receives a separately assembled chain and the
+            // owner/grantee comparison splits.
+            teeResponses.values.firstOrNull { matches(CertificateHelper.getCertificateChain(it)) }
+                ?.let { return CertificateHelper.getCertificateChain(it) }
+            generatedKeys.values.firstOrNull { matches(CertificateHelper.getCertificateChain(it.response)) }
+                ?.let { return CertificateHelper.getCertificateChain(it.response) }
+            return null
         }
 
         fun isAttestationKey(keyId: KeyIdentifier): Boolean = attestationKeys.contains(keyId)

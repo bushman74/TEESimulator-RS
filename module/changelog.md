@@ -1,3 +1,20 @@
+## TEESimulator-RS v6.2.3
+
+### Live vbmeta values
+
+The daemon could start before `ro.boot.vbmeta.digest` was readable, cache the TEE
+`verifiedBootHash` (`029556be…`) and keep attesting it after the live property became
+`baf1a7b6…`. Bootloader then reported an attested-vs-runtime mismatch.
+
+`bootHash` and `bootKey` now read their live properties on every attestation, persist
+the value, and do not create the vbmeta properties when they are absent. This also avoids
+creating `ro.boot.vbmeta.public_key_digest` while `Build.VBMETA_PUBLIC_KEY_DIGEST` remains
+`unknown`.
+
+The grant owner-chain search also covers the generated and TEE response caches, not only
+`patchedChains`; a KEY_ID owner read served from those caches otherwise left the grantee
+comparison without the exact owner chain.
+
 ## TEESimulator-RS v6.2.2
 
 ### KEY_ID follow-up descriptors
