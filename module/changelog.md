@@ -11,6 +11,10 @@ the value, and do not create the vbmeta properties when they are absent. This al
 creating `ro.boot.vbmeta.public_key_digest` while `Build.VBMETA_PUBLIC_KEY_DIGEST` remains
 `unknown`.
 
+The grant owner-chain search also covers the generated and TEE response caches, not only
+`patchedChains`; a KEY_ID owner read served from those caches otherwise left the grantee
+comparison without the exact owner chain.
+
 ## TEESimulator-RS v6.2.2
 
 ### KEY_ID follow-up descriptors
